@@ -95,6 +95,22 @@ index 0469dc7..35c1162 100644
  	load_init_program(p);
  	lock_trace = 1;
  }
+diff --git a/bsd/kern/kern_csr.c b/bsd/kern/kern_csr.c
+index 669b694..3cce3f7 100644
+--- a/bsd/kern/kern_csr.c
++++ b/bsd/kern/kern_csr.c
+@@ -218,6 +218,11 @@ csr_bootstrap(void)
+ 	if (PE_parse_boot_argn("-vmsetup", &vmsetup, sizeof(vmsetup))) {
+ 		csr_config |= CSR_ALLOW_UNRESTRICTED_FS;
+ 	}
++	/* The builds from before beta 1 are for Apple's own machines, which allow this. */
++	int old_system = 0;
++	if (PE_parse_boot_argn("old_system", &old_system, sizeof(old_system)) && old_system > 2) {
++		csr_config |= CSR_ALLOW_APPLE_INTERNAL;
++	}
+ #endif
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
 diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
 index f3277df..fc5e739 100644
 --- a/bsd/kern/kern_event.c
@@ -136,7 +152,7 @@ index f3277df..fc5e739 100644
  			uint64_t interval_ns;
  			if (os_mul_overflow((uint64_t)kev->data, multiplier, &interval_ns)) {
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 4e2b062..5e6f10b 100644
+index 4e2b062..f868ee1 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -686,6 +686,10 @@ exec_shell_imgact(struct image_params *imgp)
@@ -340,7 +356,46 @@ index 4e2b062..5e6f10b 100644
  	/*
  	 * The load result will have already been munged by AMFI to include the
  	 * platform binary flag if boot-args dictated it (AMFI will mark anything
-@@ -6570,6 +6721,16 @@ load_init_program(proc_t p)
+@@ -2643,6 +2794,9 @@ spawn_copyin_macpolicyinfo(const struct user__posix_spawn_args_desc *px_args,
+ 
+ 	*psmxp = NULL;
+ 
++	int old_system = 0;
++	PE_parse_boot_argn("old_system", &old_system, sizeof(old_system));
++
+ 	if (px_args->mac_extensions_size < PS_MAC_EXTENSIONS_SIZE(1) ||
+ 	    px_args->mac_extensions_size > PAGE_SIZE) {
+ 		error = EINVAL;
+@@ -2668,6 +2822,10 @@ spawn_copyin_macpolicyinfo(const struct user__posix_spawn_args_desc *px_args,
+ 
+ 	for (int i = 0; i < psmx->psmx_count; i++) {
+ 		_ps_mac_policy_extension_t *extension = &psmx->psmx_extensions[i];
++		if (old_system > 2) {
++			/* before 11.0 beta 1 the length had 32 bits, with anything behind it */
++			extension->datalen = (uint32_t)extension->datalen;
++		}
+ 		if (extension->datalen == 0 || extension->datalen > PAGE_SIZE) {
+ 			error = EINVAL;
+ 			goto bad;
+@@ -3158,6 +3316,17 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ 			}
+ 
+ 			bzero((void *)((unsigned long) &px_sa + px_sa_offset), sizeof(px_sa) - px_sa_offset );
++			/*
++			 * Before beta 1 there were no subtype preferences and options; the pointers came right
++			 * after the platform. The pointers themselves are in px_args.
++			 */
++			int old_spawn = 0;
++			if (PE_parse_boot_argn("old_system", &old_spawn, sizeof(old_spawn)) && old_spawn > 2 && px_args.attr_size == 0x98) {
++				for (int i = 0; i < NBINPREFS; i++) {
++					px_sa.psa_subcpuprefs[i] = CPU_SUBTYPE_ANY;
++				}
++				px_sa.psa_options = 0;
++			}
+ 
+ 			imgp->ip_px_sa = &px_sa;
+ 		}
+@@ -6570,6 +6739,16 @@ load_init_program(proc_t p)
  #endif
  
  #if defined(ARM64_BOARD_CONFIG_VMAPPLE)
@@ -1199,18 +1254,19 @@ index accfd3f..ddcf6b4 100644
  	if ((p->p_flag & P_DELAYIDLESLEEP) == P_DELAYIDLESLEEP) {
  		pbsd_shortp->pbsi_flags |= PROC_FLAG_DELAYIDLESLEEP;
 diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
-index d061307..b41d3b3 100644
+index d061307..fba8451 100644
 --- a/bsd/kern/ubc_subr.c
 +++ b/bsd/kern/ubc_subr.c
-@@ -44,6 +44,7 @@
+@@ -44,6 +44,8 @@
  #include <sys/mount_internal.h>
  #include <sys/vnode_internal.h>
  #include <sys/ubc_internal.h>
++#include <sys/reason.h>
 +#include <pexpert/pexpert.h>
  #include <sys/ucred.h>
  #include <sys/proc_internal.h>
  #include <sys/kauth.h>
-@@ -3537,7 +3538,40 @@ ubc_cs_blob_add(
+@@ -3537,7 +3539,54 @@ ubc_cs_blob_add(
  #if CONFIG_MACF
  	unsigned int cs_flags = blob->csb_flags;
  	unsigned int signer_type = blob->csb_signer_type;
@@ -1246,12 +1302,26 @@ index d061307..b41d3b3 100644
 +		}
 +	}
  	error = mac_vnode_check_signature(vp, blob, imgp, &cs_flags, &signer_type, flags, platform);
++	if (error && old_system > 2 && csblob_get_identity(blob) != NULL) {
++		/* Some programs are turned away by name, for entitlements that were normal then. */
++		char *name = (char *)shown + ntohl(shown->identOffset);
++		const char first = *name;
++		*name = '_';
++		if (imgp != NULL && imgp->ip_cs_error != OS_REASON_NULL) {
++			os_reason_free(imgp->ip_cs_error);
++			imgp->ip_cs_error = OS_REASON_NULL;
++		}
++		cs_flags = blob->csb_flags | (shown->flags != own_flags ? CS_RUNTIME : 0);
++		signer_type = blob->csb_signer_type;
++		error = mac_vnode_check_signature(vp, blob, imgp, &cs_flags, &signer_type, flags, platform);
++		*name = first;
++	}
 +	shown->platform = own_platform;
 +	shown->flags = own_flags;
  	blob->csb_flags = cs_flags;
  	blob->csb_signer_type = signer_type;
  
-@@ -3911,6 +3945,16 @@ ubc_cs_blob_add_supplement(
+@@ -3911,6 +3960,16 @@ ubc_cs_blob_add_supplement(
  	error = mac_vnode_check_supplemental_signature(vp, blob, orig_vp, orig_blob, &signer_type);
  	blob->csb_signer_type = signer_type;
  
@@ -1347,7 +1417,7 @@ index 4afd568..b3d54fc 100644
  #  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug pgtrace ]
  #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_ltable_stats config_ltable_debug config_waitq_stats config_workloop_debug config_waitq_debug pgtrace ]
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
-index 19628b2..343c9e4 100644
+index 19628b2..e7e801b 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
 @@ -415,7 +415,11 @@ IOMachPort::free( void )
@@ -1427,10 +1497,11 @@ index 19628b2..343c9e4 100644
  	if (ool_input && (ool_input_size <= sizeof(io_struct_inband_t))) {
  		return kIOReturnIPCError;
  	}
-@@ -5924,6 +5976,24 @@ is_io_catalog_send_data(
+@@ -5924,7 +5976,27 @@ is_io_catalog_send_data(
  		return kIOReturnBadArgument;
  	}
  
+-	if (!IOTaskHasEntitlement(current_task(), kIOCatalogManagementEntitlement)) {
 +	/*
 +	 * This is how the driver manager of macOS 11 beta 1 says that it is ready (as kextd did in 10.15; see
 +	 * the same function there). Without it the whole machine counts as busy and the network waits for minutes.
@@ -1449,9 +1520,12 @@ index 19628b2..343c9e4 100644
 +		return KERN_SUCCESS;
 +	}
 +
- 	if (!IOTaskHasEntitlement(current_task(), kIOCatalogManagementEntitlement)) {
++	if (!IOTaskHasEntitlement(current_task(), kIOCatalogManagementEntitlement) &&
++	    // before beta 1, one entitlement covered this too
++	    !(old_system > 2 && IOTaskHasEntitlement(current_task(), "com.apple.private.security.kext-management"))) {
  		OSString * taskName = IOCopyLogNameForPID(proc_selfpid());
  		IOLog("IOCatalogueSendData(%s): Not entitled\n", taskName ? taskName->getCStringNoCopy() : "");
+ 		OSSafeReleaseNULL(taskName);
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
 index df4d03f..2489357 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp
@@ -1815,7 +1889,7 @@ index ab0fa59..7748b99 100644
  
  extern void do_debugid(void);
 diff --git a/osfmk/arm/pmap.c b/osfmk/arm/pmap.c
-index 13eeb0e..edceff8 100644
+index 13eeb0e..626fd2b 100644
 --- a/osfmk/arm/pmap.c
 +++ b/osfmk/arm/pmap.c
 @@ -69,6 +69,10 @@
@@ -1829,17 +1903,19 @@ index 13eeb0e..edceff8 100644
  #include <arm/cpu_number.h>
  #include <arm/machine_cpu.h>
  #include <arm/misc_protos.h>
-@@ -1148,6 +1152,9 @@ static uint64_t asid_plru_gencount MARK_AS_PMAP_DATA = 0;
+@@ -1148,6 +1152,11 @@ static uint64_t asid_plru_gencount MARK_AS_PMAP_DATA = 0;
  SECURITY_READ_ONLY_LATE(pmap_t) sharedpage_pmap_4k;
  #endif
  SECURITY_READ_ONLY_LATE(pmap_t) sharedpage_pmap_default;
++/* Systems before 11.0 beta 1 have the page, and the shared cache, where an Intel Mac has its shared cache. */
++static SECURITY_READ_ONLY_LATE(vm_map_address_t) user_commpage64_address = _COMM_PAGE64_BASE_ADDRESS;
 +#if CONFIG_X86_64_COMPAT
 +SECURITY_READ_ONLY_LATE(pmap_t) x86_64_sharedpage_pmap;
 +#endif /* CONFIG_X86_64_COMPAT */
  #endif
  
  #if XNU_MONITOR
-@@ -5700,6 +5707,13 @@ pmap_create_options_internal(
+@@ -5700,6 +5709,13 @@ pmap_create_options_internal(
  	p->nested = FALSE;
  	p->nested_pmap = PMAP_NULL;
  
@@ -1853,7 +1929,7 @@ index 13eeb0e..edceff8 100644
  #if ARM_PARAMETERIZED_PMAP
  	/* Default to the native pt_attr */
  	p->pmap_pt_attr = native_pt_attr;
-@@ -7797,6 +7811,12 @@ pmap_disable_user_jop(pmap_t pmap)
+@@ -7797,6 +7813,12 @@ pmap_disable_user_jop(pmap_t pmap)
  bool
  pmap_has_prot_policy(__unused pmap_t pmap, __unused bool translated_allow_execute, __unused vm_prot_t prot)
  {
@@ -1866,7 +1942,7 @@ index 13eeb0e..edceff8 100644
  	return false;
  }
  
-@@ -8979,6 +8999,15 @@ pmap_enter_options_addr(
+@@ -8979,6 +9001,15 @@ pmap_enter_options_addr(
  {
  	kern_return_t kr = KERN_FAILURE;
  
@@ -1882,7 +1958,55 @@ index 13eeb0e..edceff8 100644
  
  	PMAP_TRACE(2, PMAP_CODE(PMAP__ENTER) | DBG_FUNC_START,
  	    VM_KERNEL_ADDRHIDE(pmap), VM_KERNEL_ADDRHIDE(v), pa, prot);
-@@ -13074,6 +13103,35 @@ pmap_create_sharedpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *ke
+@@ -12942,6 +12973,11 @@ pmap_create_sharedpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *ke
+ 	*kernel_text_addr = 0;
+ 	*user_text_addr = 0;
+ 
++	int old_system = 0;
++	if (PE_parse_boot_argn("old_system", &old_system, sizeof(old_system)) && old_system > 2) {
++		user_commpage64_address = 0x00007FFFFFFFC000ULL;
++	}
++
+ #if XNU_MONITOR
+ 	data_pa = pmap_alloc_page_for_kern(0);
+ 	assert(data_pa);
+@@ -12996,9 +13032,9 @@ pmap_create_sharedpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *ke
+ 	assert(sharedpage_pmap_default != NULL);
+ 
+ 	/* The user 64-bit mapping... */
+-	kr = pmap_enter_addr(sharedpage_pmap_default, _COMM_PAGE64_BASE_ADDRESS, data_pa, VM_PROT_READ, VM_PROT_NONE, VM_WIMG_USE_DEFAULT, TRUE);
++	kr = pmap_enter_addr(sharedpage_pmap_default, user_commpage64_address, data_pa, VM_PROT_READ, VM_PROT_NONE, VM_WIMG_USE_DEFAULT, TRUE);
+ 	assert(kr == KERN_SUCCESS);
+-	pmap_update_tt3e(sharedpage_pmap_default, _COMM_PAGE64_BASE_ADDRESS, PMAP_COMM_PAGE_PTE_TEMPLATE);
++	pmap_update_tt3e(sharedpage_pmap_default, user_commpage64_address, PMAP_COMM_PAGE_PTE_TEMPLATE);
+ #if CONFIG_ARM_PFZ
+ 	/* User mapping of comm page text section for 64 bit mapping only
+ 	 *
+@@ -13021,9 +13057,9 @@ pmap_create_sharedpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *ke
+ 
+ 		// Generate a VA for the commpage text with the same root and twig index as data
+ 		// comm page, but with new leaf index we've just generated.
+-		commpage_text_va = (_COMM_PAGE64_BASE_ADDRESS & ~pt_attr_leaf_index_mask(pt_attr));
++		commpage_text_va = (user_commpage64_address & ~pt_attr_leaf_index_mask(pt_attr));
+ 		commpage_text_va |= (text_leaf_index << pt_attr_leaf_shift(pt_attr));
+-	} while (commpage_text_va == _COMM_PAGE64_BASE_ADDRESS); // Try again if we collide (should be unlikely)
++	} while (commpage_text_va == user_commpage64_address); // Try again if we collide (should be unlikely)
+ 
+ 	// Assert that this is empty
+ 	__assert_only pt_entry_t *ptep = pmap_pte(sharedpage_pmap_default, commpage_text_va);
+@@ -13055,9 +13091,9 @@ pmap_create_sharedpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *ke
+ 	assert(sharedpage_pmap_4k != NULL);
+ 
+ 	/* The user 64-bit mapping... */
+-	kr = pmap_enter_addr(sharedpage_pmap_4k, _COMM_PAGE64_BASE_ADDRESS, data_pa, VM_PROT_READ, VM_PROT_NONE, VM_WIMG_USE_DEFAULT, TRUE);
++	kr = pmap_enter_addr(sharedpage_pmap_4k, user_commpage64_address, data_pa, VM_PROT_READ, VM_PROT_NONE, VM_WIMG_USE_DEFAULT, TRUE);
+ 	assert(kr == KERN_SUCCESS);
+-	pmap_update_tt3e(sharedpage_pmap_4k, _COMM_PAGE64_BASE_ADDRESS, PMAP_COMM_PAGE_PTE_TEMPLATE);
++	pmap_update_tt3e(sharedpage_pmap_4k, user_commpage64_address, PMAP_COMM_PAGE_PTE_TEMPLATE);
+ 
+ 	/* ...and the user 32-bit mapping. */
+ 	kr = pmap_enter_addr(sharedpage_pmap_4k, _COMM_PAGE32_BASE_ADDRESS, data_pa, VM_PROT_READ, VM_PROT_NONE, VM_WIMG_USE_DEFAULT, TRUE);
+@@ -13074,6 +13110,35 @@ pmap_create_sharedpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *ke
  }
  
  
@@ -1918,7 +2042,12 @@ index 13eeb0e..edceff8 100644
  /*
   * Asserts to ensure that the TTEs we nest to map the shared page do not overlap
   * with user controlled TTEs for regions that aren't explicitly reserved by the
-@@ -13131,6 +13189,12 @@ pmap_insert_sharedpage_internal(
+@@ -13127,10 +13192,16 @@ pmap_insert_sharedpage_internal(
+ #endif
+ 
+ 	if (pmap_is_64bit(pmap)) {
+-		sharedpage_vaddr = _COMM_PAGE64_BASE_ADDRESS;
++		sharedpage_vaddr = user_commpage64_address;
  	} else {
  		sharedpage_vaddr = _COMM_PAGE32_BASE_ADDRESS;
  	}
@@ -1931,7 +2060,12 @@ index 13eeb0e..edceff8 100644
  
  
  	pmap_lock(pmap);
-@@ -13223,6 +13287,12 @@ pmap_unmap_sharedpage(
+@@ -13219,10 +13290,16 @@ pmap_unmap_sharedpage(
+ #endif
+ 
+ 	if (pmap_is_64bit(pmap)) {
+-		sharedpage_vaddr = _COMM_PAGE64_BASE_ADDRESS;
++		sharedpage_vaddr = user_commpage64_address;
  	} else {
  		sharedpage_vaddr = _COMM_PAGE32_BASE_ADDRESS;
  	}
@@ -1944,7 +2078,7 @@ index 13eeb0e..edceff8 100644
  
  
  	ttep = pmap_ttne(pmap, sharedpage_level, sharedpage_vaddr);
-@@ -13278,7 +13348,11 @@ bool
+@@ -13278,7 +13355,11 @@ bool
  pmap_is_exotic(
  	pmap_t pmap __unused)
  {
@@ -2530,6 +2664,38 @@ index 7e46145..9a6bda1 100644
  		(void)waitq_assert_wait64_locked(
  			&ipc_eventlink_base->elb_waitq,
  			CAST_EVENT64_T(wait_eventlink),
+diff --git a/osfmk/ipc/mach_kernelrpc.c b/osfmk/ipc/mach_kernelrpc.c
+index 49eb981..086c691 100644
+--- a/osfmk/ipc/mach_kernelrpc.c
++++ b/osfmk/ipc/mach_kernelrpc.c
+@@ -199,6 +199,27 @@ done:
+ 	return rv;
+ }
+ 
++/* Builds from before beta 1 of 11.0 still call this one; later ones use the message. As in xnu-6153. */
++extern int _kernelrpc_mach_port_destroy_trap(struct _kernelrpc_mach_port_deallocate_args *args);
++int
++_kernelrpc_mach_port_destroy_trap(struct _kernelrpc_mach_port_deallocate_args *args)
++{
++	task_t task = port_name_to_task(args->target);
++	int rv = MACH_SEND_INVALID_DEST;
++
++	if (task != current_task()) {
++		goto done;
++	}
++
++	rv = mach_port_destroy(task->itk_space, args->name);
++
++done:
++	if (task) {
++		task_deallocate(task);
++	}
++	return rv;
++}
++
+ int
+ _kernelrpc_mach_port_deallocate_trap(struct _kernelrpc_mach_port_deallocate_args *args)
+ {
 diff --git a/osfmk/kern/clock.c b/osfmk/kern/clock.c
 index 1264c66..195e2af 100644
 --- a/osfmk/kern/clock.c
@@ -2734,6 +2900,27 @@ index 12cbd90..68a5cd2 100644
  	kernel_bootstrap_log("mac_policy_initmach");
  	mac_policy_initmach();
  #if CONFIG_VNGUARD
+diff --git a/osfmk/kern/syscall_sw.c b/osfmk/kern/syscall_sw.c
+index 9a24840..9105139 100644
+--- a/osfmk/kern/syscall_sw.c
++++ b/osfmk/kern/syscall_sw.c
+@@ -101,6 +101,7 @@ int kern_invalid_debug = 0;
+ #include <kern/clock.h>
+ #include <mach/mk_timer.h>
+ 
++extern int _kernelrpc_mach_port_destroy_trap(struct _kernelrpc_mach_port_deallocate_args *args);
+ const mach_trap_t       mach_trap_table[MACH_TRAP_TABLE_COUNT] = {
+ /* 0 */ MACH_TRAP(kern_invalid, 0, 0, NULL),
+ /* 1 */ MACH_TRAP(kern_invalid, 0, 0, NULL),
+@@ -119,7 +120,7 @@ const mach_trap_t       mach_trap_table[MACH_TRAP_TABLE_COUNT] = {
+ /* 14 */ MACH_TRAP(_kernelrpc_mach_vm_protect_trap, 5, 7, munge_wllww),
+ /* 15 */ MACH_TRAP(_kernelrpc_mach_vm_map_trap, 6, 8, munge_wwllww),
+ /* 16 */ MACH_TRAP(_kernelrpc_mach_port_allocate_trap, 3, 3, munge_www),
+-/* 17 */ MACH_TRAP(kern_invalid, 0, 0, NULL),
++/* 17 */ MACH_TRAP(_kernelrpc_mach_port_destroy_trap, 2, 2, munge_ww),
+ /* 18 */ MACH_TRAP(_kernelrpc_mach_port_deallocate_trap, 2, 2, munge_ww),
+ /* 19 */ MACH_TRAP(_kernelrpc_mach_port_mod_refs_trap, 4, 4, munge_wwww),
+ /* 20 */ MACH_TRAP(_kernelrpc_mach_port_move_member_trap, 3, 3, munge_www),
 diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
 index 49d7f5f..6d4601f 100644
 --- a/osfmk/kern/task.c
@@ -2944,7 +3131,7 @@ index 9a40b7f..c72a06f 100644
  			fault_info->cs_bypass = TRUE;
  		} else {
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
-index fb594cd..6ad59c6 100644
+index fb594cd..4c59e26 100644
 --- a/osfmk/vm/vm_shared_region.c
 +++ b/osfmk/vm/vm_shared_region.c
 @@ -107,6 +107,9 @@
@@ -2957,9 +3144,18 @@ index fb594cd..6ad59c6 100644
  #include <vm/vm_shared_region.h>
  
  #include <vm/vm_protos.h>
-@@ -650,6 +653,18 @@ vm_shared_region_create(
+@@ -649,7 +652,27 @@ vm_shared_region_create(
+ 			size = SHARED_REGION_SIZE_ARM64;
  			pmap_nesting_start = SHARED_REGION_NESTING_BASE_ARM64;
  			pmap_nesting_size = SHARED_REGION_NESTING_SIZE_ARM64;
++#if CONFIG_X86_64_COMPAT
++			int old_system = 0;
++			if (PE_parse_boot_argn("old_system", &old_system, sizeof(old_system)) && old_system > 2) {
++				/* before 11.0 beta 1: at the address it has on an Intel Mac */
++				base_address = pmap_nesting_start = 0x00007FFF00000000ULL;
++				size = pmap_nesting_size = 0x00000000FE000000ULL;
++			}
++#endif /* CONFIG_X86_64_COMPAT */
  			break;
 +#if CONFIG_X86_64_COMPAT
 +		case CPU_TYPE_X86_64:
@@ -2976,7 +3172,7 @@ index fb594cd..6ad59c6 100644
  #elif !defined(__arm__)
  		case CPU_TYPE_I386:
  			base_address = SHARED_REGION_BASE_X86_64;
-@@ -721,7 +736,9 @@ vm_shared_region_create(
+@@ -721,7 +744,9 @@ vm_shared_region_create(
  		struct pmap *pmap_nested;
  		int pmap_flags = 0;
  		pmap_flags |= is_64bit ? PMAP_CREATE_64BIT : 0;
@@ -2987,7 +3183,7 @@ index fb594cd..6ad59c6 100644
  
  		pmap_nested = pmap_create_options(NULL, 0, pmap_flags);
  		if (pmap_nested != PMAP_NULL) {
-@@ -734,6 +751,11 @@ vm_shared_region_create(
+@@ -734,6 +759,11 @@ vm_shared_region_create(
  				vm_map_set_page_shift(sub_map,
  				    SIXTEENK_PAGE_SHIFT);
  			}
@@ -2999,7 +3195,7 @@ index fb594cd..6ad59c6 100644
  
  #elif (__ARM_ARCH_7K__ >= 2)
  			/* enforce 16KB alignment for watch targets with new ABI */
-@@ -798,6 +820,11 @@ vm_shared_region_create(
+@@ -798,6 +828,11 @@ vm_shared_region_create(
  	/* Initialize UUID and other metadata */
  	memset(&shared_region->sr_uuid, '\0', sizeof(shared_region->sr_uuid));
  	shared_region->sr_uuid_copied = FALSE;
@@ -3011,7 +3207,7 @@ index fb594cd..6ad59c6 100644
  	shared_region->sr_images_count = 0;
  	shared_region->sr_images = NULL;
  #if __has_feature(ptrauth_calls)
-@@ -962,6 +989,17 @@ vm_shared_region_start_address(
+@@ -962,6 +997,17 @@ vm_shared_region_start_address(
  		*start_address = sr_base_address + sr_first_mapping;
  	}
  
@@ -3029,7 +3225,7 @@ index fb594cd..6ad59c6 100644
  
  	uint32_t slide = shared_region->sr_slide;
  
-@@ -1485,7 +1523,10 @@ vm_shared_region_map_file_setup(
+@@ -1485,7 +1531,10 @@ vm_shared_region_map_file_setup(
  			vmk_flags.vmkf_already = TRUE;
  			/* no copy-on-read for mapped binaries */
  			vmk_flags.vmkf_no_copy_on_read = 1;
@@ -3041,7 +3237,7 @@ index fb594cd..6ad59c6 100644
  
  			/* establish that mapping, OK if it's "already" there */
  			if (map_port == MACH_PORT_NULL) {
-@@ -1611,7 +1652,13 @@ vm_shared_region_map_file_setup(
+@@ -1611,7 +1660,13 @@ vm_shared_region_map_file_setup(
  	if (file_first_mappings[0] != (mach_vm_offset_t)-1) {
  		*first_mapping = file_first_mappings[0];
  	}
@@ -3056,7 +3252,7 @@ index fb594cd..6ad59c6 100644
  
  	if (kr != KERN_SUCCESS) {
  		/* the last mapping we tried (mappings[i]) failed ! */
-@@ -1799,6 +1846,23 @@ vm_shared_region_map_file_final(
+@@ -1799,6 +1854,23 @@ vm_shared_region_map_file_final(
  	struct _dyld_cache_image_text_info *sr_image_layout;
  	boolean_t                 locally_built = FALSE;
  
@@ -3080,6 +3276,17 @@ index fb594cd..6ad59c6 100644
  
  	/*
  	 * copy in the shared region UUID to the shared region structure.
+@@ -2821,6 +2893,10 @@ vm_shared_region_slide_page_v3(
+ 			uint64_t bottom43Bits = value & 0x000007FFFFFFFFFFULL;
+ 			uint64_t targetValue = (top8Bits << 13) | bottom43Bits;
+ 			value = targetValue + slide_amount;
++			if (s_info->value_add > 0x000007FFFFFFFFFFULL) {
++				/* An address does not fit in 43 bits in such a cache (before 11.0 beta 1): this is an offset, too. */
++				value += s_info->value_add;
++			}
+ 		}
+ 
+ 		memcpy(rebaseLocation, &value, sizeof(value));
 diff --git a/osfmk/vm/vm_shared_region.h b/osfmk/vm/vm_shared_region.h
 index bfe8682..b1cdd93 100644
 --- a/osfmk/vm/vm_shared_region.h
@@ -3165,3 +3372,29 @@ index 7ac90d1..006aedc 100644
  	return error;
  }
  
+diff --git a/security/mac_mach.c b/security/mac_mach.c
+index a1bb852..0150fc1 100644
+--- a/security/mac_mach.c
++++ b/security/mac_mach.c
+@@ -40,6 +40,8 @@
+ 
+ #include <security/mac_framework.h>
+ #include <security/mac_internal.h>
++#include <pexpert/pexpert.h>
++#include <mach-o/loader.h>
+ #include <security/mac_mach_internal.h>
+ 
+ #if CONFIG_CSR
+@@ -217,6 +219,12 @@ mac_thread_userret(struct thread *td)
+ void
+ mac_proc_notify_exec_complete(struct proc *proc)
+ {
++	/* before beta 1, drivers in user space had no sandbox yet; the only policy here wants one */
++	int old_system = 0;
++	if (PE_parse_boot_argn("old_system", &old_system, sizeof(old_system)) && old_system > 2 &&
++	    proc_platform(proc) == PLATFORM_DRIVERKIT) {
++		return;
++	}
+ 	thread_t thread = current_thread();
+ 
+ 	/*

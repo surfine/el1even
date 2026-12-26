@@ -29,6 +29,7 @@ import account      # noqa: E402
 import bootpolicy   # noqa: E402
 import devicetree   # noqa: E402
 import dtk          # noqa: E402
+import dump         # noqa: E402
 import firmware     # noqa: E402
 import gpudriver    # noqa: E402
 import kernelcache  # noqa: E402
@@ -80,6 +81,7 @@ def qemu(vm, settings, boot_args, display):
     # that moment, so take it all at the start if there is enough.
     early = "on" if sysctl("hw.memsize") >= 16 << 30 else "off"
     name, isa = ("Developer Transition Kit", ",isa=a12z") if "dtk" in settings else ("macOS Big Sur", "")
+    network = "user,id=n0,ipv6=off" + (",restrict=on" if settings.get("dtk") in dtk.INTERNAL else "")
     return [str(ROOT / "bin/qemu-system-aarch64"), "-name", name,
             "-accel", f"hvf,kernel-irqchip=on{isa}", "-M", f"vmapple,uuid={bootpolicy.ECID:#x},tablet=usb-tablet,memory-backend=ram",
             "-object", f"memory-backend-ram,id=ram,size={settings['memory']}M,prealloc={early}",
@@ -91,7 +93,7 @@ def qemu(vm, settings, boot_args, display):
             "-device", f"loader,file={path('firmware.cpio')},addr=0x120000000,force-raw=on",
             # Without the control queue, the guest cannot join a multicast group. If one is
             # wanted before the interface is up, macOS gives up on the interface.
-            "-netdev", "user,id=n0,ipv6=off",
+            "-netdev", network,
             "-device", "virtio-net-pci,netdev=n0,romfile=,ctrl_vq=on,ctrl_rx=on",
             "-audiodev", "coreaudio,id=sound", "-device", "usb-audio,audiodev=sound,buffer=24576",
             "-display", display, "-serial", f"file:{path('console.log')}", "-monitor", "none"]
@@ -212,13 +214,24 @@ def get_macos(installer, folder):
 
 
 def get_dtk(source, installer, vm, folder):
-    """The same for an early release of macOS 11, from its restore file. The drivers of 11.7.11 go to vm/drivers.dmg."""
+    """The same for an early release of macOS 11, from --dtk. The drivers of 11.7.11 go to vm/drivers.dmg."""
     name = dtk.SYSTEMS[source.build][0]
-    if not (folder / "system.dmg").exists():
-        say(f"Getting {name} from the restore file ({source.archive.size([source.system]) / GB:.1f} GB)")
-        source.archive.fetch(source.system, folder / "system.dmg", progress)
-    for f in ("trustcache", "base-trustcache"):
-        source.archive.fetch(source.trust_cache, folder / f)
+    caches = folder / "trustcache", folder / "base-trustcache"
+    if source.build in dtk.INTERNAL:
+        if not all(f.exists() for f in (folder / "system.dmg", *caches)):
+            say(f"Copying {name} (this can take half an hour)")
+            part = folder / "unfinished.dmg"       # hdiutil goes by the name
+            part.unlink(missing_ok=True)
+            programs = source.copy(part, progress)
+            for f in caches:
+                f.write_bytes(gpudriver.trust(dump.trust_cache(), programs))
+            os.replace(part, folder / "system.dmg")
+    else:
+        if not (folder / "system.dmg").exists():
+            say(f"Getting {name} from the restore file ({source.archive.size([source.system]) / GB:.1f} GB)")
+            source.archive.fetch(source.system, folder / "system.dmg", progress)
+        for f in caches:
+            source.archive.fetch(source.trust_cache, f)
     restore.Archive(restore.MACHINE).fetch(restore.DEVICE_TREE, folder / "devicetree.im4p")
     if not (vm / "drivers.dmg").exists():
         say(f"Getting the drivers of macOS 11.7.11 from {'its installer' if installer else 'Apple'} (1.7 GB)")
@@ -250,16 +263,19 @@ def create(args):
     ram = sysctl("hw.memsize") >> 20
     settings = {"cpus": args.cpus or max(2, min(cores, 8)),
                 "memory": args.memory * 1024 if args.memory else max(4096, min(ram // 3, 8192))}
-    if not 40 <= args.size <= 2000:
-        sys.exit("--size must be between 40 and 2000 GB.")
     if args.memory is not None and not 4 <= args.memory <= 16:
         sys.exit("--memory must be between 4 and 16 GB.")
     source = None
     if args.dtk:
-        source = dtk.Restore(args.dtk)
+        source = dtk.open_source(args.dtk)
         settings["dtk"] = source.build
         if args.cpus is not None and not 2 <= args.cpus <= dtk.CORES:
             sys.exit(f"--cpus must be between 2 and {dtk.CORES} with --dtk.")
+    internal = source and source.build in dtk.INTERNAL      # the files of these are not compressed
+    least, usual = (80, 96) if internal else (40, 64)
+    size = args.size or usual
+    if not least <= size <= 2000:
+        sys.exit(f"--size must be between {least} and 2000 GB.")
     vm.mkdir(parents=True, exist_ok=True)
     download = vm / "download"
     # An earlier try may have left the files of another version there.
@@ -270,7 +286,7 @@ def create(args):
     version.write_text(build)
 
     have = sum(f.stat().st_size for f in download.iterdir())
-    need = (50 * GB if have < 11 * GB else 38 * GB)
+    need = (50 * GB if have < 11 * GB else 38 * GB) + (50 * GB if internal else 0)
     if shutil.disk_usage(vm).free < need:
         sys.exit(f"{vm} needs {need // GB} GB of free space. Choose another disk with --dir.")
     name, password = new_account(args)
@@ -299,7 +315,7 @@ def create(args):
 
         say("Building the disk")
         disk = tmp / "disk.img"
-        mkdisk.build(download / "system.dmg", boot, disk, args.size, data, not source)
+        mkdisk.build(download / "system.dmg", boot, disk, size, data, not source)
         if source:
             dtk.install(disk, vm / "drivers.dmg", source.build)
         else:
@@ -394,8 +410,9 @@ def main():
         p = sub.add_parser(f.__name__)
         p.set_defaults(run=f)
         if f is create:
-            p.add_argument("--dtk", metavar="IPSW", help="make a Developer Transition Kit (A12Z) instead: the restore file "
-                           "of macOS 11.0 beta 1 (20A5299w) or 11.2.3 (20D91), on this Mac or its address at Apple")
+            p.add_argument("--dtk", metavar="FILE", help="make a Developer Transition Kit (A12Z) instead: the restore file "
+                           "of macOS 11.0 beta 1 (20A5299w) or 11.2.3 (20D91), on this Mac or its address at Apple, or a "
+                           "disk image (.dmg) or folder with a copy of 20A2261g or 20A2314a")
         else:
             p.add_argument("--dtk", action="store_true", help="the Developer Transition Kit instead of the usual virtual Mac")
         p.add_argument("--dir", type=lambda s: pathlib.Path(s).expanduser().resolve(),
@@ -407,7 +424,8 @@ def main():
                            help="run it on Apple's Virtualization.framework this time instead of on QEMU (experimental)")
         if f is create:
             p.set_defaults(vz=False)
-            p.add_argument("--size", type=int, default=64, help="disk size in GB; the file grows as it fills (default: 64)")
+            p.add_argument("--size", type=int, help="disk size in GB; the file grows as it fills "
+                           "(default: 64, or 96 for a copy of a kit's disk)")
             p.add_argument("--memory", type=int, help="memory in GB, 4 to 16 (default: a third of this Mac's, at most 8)")
             p.add_argument("--cpus", type=int, help="processor cores (default: this Mac's fast cores)")
             p.add_argument("--user", help="account name")

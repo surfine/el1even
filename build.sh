@@ -115,10 +115,11 @@ xcrun clang -arch arm64e -arch x86_64 -mmacosx-version-min=11.0 -fobjc-arc -Os -
     -install_name /System/Library/Extensions/AppleParavirtGPUMetalIOGPUFamily.bundle/Contents/Resources/readback.dylib
 # For the Developer Transition Kit. Programs for Intel processors use the graphics driver too, but not its compiler.
 plugin=/System/Library/Extensions/AppleParavirtGPUMetalIOGPUFamily.bundle/Contents/Resources
-xcrun clang -arch arm64e -arch x86_64 -mmacosx-version-min=11.0 -fobjc-arc -O1 -Wall \
-    -Wno-incompatible-function-pointer-types -Wl,-no_warn_inits -dynamiclib \
+for_kit=(-arch arm64e -arch x86_64 -mmacosx-version-min=11.0 -O1 -Wall -Wno-incompatible-function-pointer-types)
+xcrun clang "${for_kit[@]}" -fno-objc-arc -c -o work/shmem.o src/dtk/shmem.m
+xcrun clang "${for_kit[@]}" -fobjc-arc -Wl,-no_warn_inits -dynamiclib \
     -framework Foundation -framework Metal -framework IOKit -o share/dtk.dylib \
-    src/readback.m src/dtk/a12z.m src/dtk/tile.m src/dtk/fetch.m src/dtk/lock.m -install_name $plugin/dtk.dylib
+    src/readback.m src/dtk/a12z.m src/dtk/tile.m src/dtk/fetch.m src/dtk/lock.m work/shmem.o -install_name $plugin/dtk.dylib
 compiler=libAppleParavirtCompilerPluginIOGPUFamily.dylib
 xcrun clang -arch arm64e -mmacosx-version-min=11.0 -dynamiclib -x c /dev/null -o share/$compiler \
     -Wl,-reexport_library,src/dtk/compiler.tbd -install_name $plugin/$compiler
