@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check whether a program can run on a Developer Transition Kit (A12Z, macOS 11), without running it.
 
-  check.py <app, program or folder> [--system 11.2] [--imports imports.txt]
+  check.py <app, .ipa file, program or folder> [--system 11.2] [--imports imports.txt]
 
 It looks at every Mach-O file inside and reports:
   - files without code for arm64, and files that ask for a newer macOS
@@ -43,8 +43,19 @@ def programs(path):
             yield p
 
 
+def unpack(ipa, folder):
+    """The app inside an .ipa file, which is a ZIP archive"""
+    subprocess.run(["ditto", "-x", "-k", ipa, folder], check=True)
+    return next(pathlib.Path(folder, "Payload").glob("*.app"))
+
+
 def version(text):
     return tuple(int(n) for n in text.split("."))
+
+
+def encrypted(path):
+    """Apps for iPhone and iPad from the App Store: what the disassembler shows is noise"""
+    return bool(re.search(r"cryptid [1-9]", tool("otool", "-arch", "arm64", "-l", path)))
 
 
 def newer_instructions(path):
@@ -82,11 +93,23 @@ def names(words):
     return {w: line[1].strip() for w, line in zip(words, lines, strict=True) if "<unknown>" not in line[1]}
 
 
+def short(library):
+    """The name that nm and dyld_info use: libobjc for /usr/lib/libobjc.A.dylib"""
+    return re.sub(r"(\.[0-9A-Z.]+)?\.dylib$", "", library.rsplit("/", 1)[1])
+
+
 def imports(path):
     """(library, symbol, weak) for everything that the program takes from another library"""
+    found = {}
+    # Neither shows all: a program can lack names in its symbol table, and dyld_info leaves out some that only nm has
     for line in tool("nm", "-arch", "arm64", "-m", "-u", path).splitlines():
         if m := re.search(r"\(undefined\)( weak)? external (\S+) \(from (.+)\)", line):
-            yield m[3], m[2], bool(m[1])
+            found[m[3], m[2]] = bool(m[1])
+    for line in tool("dyld_info", "-arch", "arm64", "-imports", path).splitlines():
+        if m := re.match(r"\s+0x\w+\s+(\S+) (\[weak-import\])? ?\(from (.+)\)", line):
+            found[m[3], m[1]] = bool(m[2])
+    for (library, symbol), weak in found.items():
+        yield library, symbol, weak
 
 
 def main():
@@ -98,6 +121,9 @@ def main():
     if not args.path.exists():
         print(f"{args.path} does not exist", file=sys.stderr)
         return 2
+    if args.path.suffix == ".ipa":
+        folder = tempfile.TemporaryDirectory()
+        args.path = unpack(args.path, folder.name)
     found, wanted, bad = list(programs(args.path)), set(), False
 
     def report(path, text, stops=True):
@@ -114,24 +140,40 @@ def main():
             report(info, f"LSMinimumSystemVersion is {least}")
     with concurrent.futures.ThreadPoolExecutor(min(4, os.cpu_count())) as pool:
         newer = dict(zip(found, pool.map(newer_instructions, found)))
+    phone = None
+    system = version(args.system)
+    like_ios = (system[0] + 3, system[1] + 2 if len(system) > 1 else 2)     # macOS 11.2 has the functions of iOS 14.4
     for path in found:
         if "arm64" not in tool("lipo", "-archs", path).split():
             report(path, "no code for arm64")
             continue
+        if encrypted(path):
+            report(path, "encrypted by the App Store, so nobody can check or change it")
+            continue
         load = tool("otool", "-arch", "arm64", "-l", path)
-        if m := re.search(r"minos (\S+)", load):
+        m = re.search(r"minos (\S+)", load) or re.search(r"cmd LC_VERSION_MIN_IPHONEOS\n.*\n\s+version (\S+)", load)
+        if re.search(r"LC_VERSION_MIN_IPHONEOS|\n\s+platform (2|IOS)\n", load):
+            phone = max(phone or (0,), version(m[1]))
+        elif re.search(r"\n\s+platform (6|MACCATALYST)\n", load):
+            if version(m[1]) > like_ios:
+                report(path, f"built for iOS {m[1]} or later; macOS {args.system} has the functions of iOS "
+                       + ".".join(map(str, like_ios)))
+        elif m:
             if version(m[1]) > version(args.system):
                 report(path, f"built for macOS {m[1]} or later; build it for 11.0")
         paths = {}
         for kind, name in re.findall(r"cmd (LC_\w*DYLIB)\n.*\n\s+name (.+) \(offset", load):
             if kind == "LC_ID_DYLIB":
                 continue
-            paths[re.sub(r"\.dylib$", "", name.rsplit("/", 1)[1])] = name
+            paths[short(name)] = name
             if name.startswith("@rpath/libswift_") and not any(p.name == name.rsplit("/", 1)[1] for p in found):
                 report(path, f"needs {name}, which macOS 11 does not have; put it in the app")
             elif not name.startswith(("@", "/usr/lib/", "/System/")):
                 report(path, f"needs {name}, which is outside the app")
         weak = []
+        wanted.update((name, "-", kind != "LC_LOAD_DYLIB") for kind, name in
+                      re.findall(r"cmd (LC_LOAD_(?:WEAK_)?DYLIB)\n.*\n\s+name (.+) \(offset", load)
+                      if name.startswith(("/usr/lib/", "/System/")))
         for library, symbol, is_weak in imports(path):
             where = paths.get(library, "")
             if where.startswith(("/usr/lib/", "/System/")):
@@ -143,6 +185,13 @@ def main():
                    + ", ".join(sorted(weak)[:8]) + (" ..." if len(weak) > 8 else ""), stops=False)
         for function, names in sorted(newer[path].items()):
             report(path, f"{', '.join(sorted(names))} in {function}")
+    if phone:
+        least = ".".join(map(str, phone))
+        print("STOP  this is an app for iPhone or iPad. adapt.py can make a copy that starts on the kit")
+        bad = True
+        if phone > like_ios:
+            print(f"STOP  it needs iOS {least}, and macOS {args.system} has the functions of iOS "
+                  f"{'.'.join(map(str, like_ios))}. Look for an older release")
     if args.imports:
         args.imports.write_text("".join(f"{w}\t{s}\t{'weak' if k else 'strong'}\n" for w, s, k in sorted(wanted)))
         print(f"{len(wanted)} imports are in {args.imports}")

@@ -1,0 +1,246 @@
+# https://github.com/metaspartan/mactop d4220426062691a8a4cb2170fbb099475c5da7a4
+diff --git a/internal/app/adapter_power.go b/internal/app/adapter_power.go
+index e731270..10d97d9 100644
+--- a/internal/app/adapter_power.go
++++ b/internal/app/adapter_power.go
+@@ -20,7 +20,7 @@ static int mactop_read_adapter_power(int *connected, long long *rated_w,
+                                      long long *in_mw, long long *load_mw) {
+     *connected = 0;
+     *rated_w = *in_mw = *load_mw = 0;
+-    io_service_t bat = IOServiceGetMatchingService(kIOMainPortDefault,
++    io_service_t bat = IOServiceGetMatchingService(MACH_PORT_NULL,
+                          IOServiceNameMatching("AppleSmartBattery"));
+     if (!bat)
+         return 0;
+diff --git a/internal/app/battery.go b/internal/app/battery.go
+index 6b69f35..ddb72dc 100644
+--- a/internal/app/battery.go
++++ b/internal/app/battery.go
+@@ -14,7 +14,7 @@ package app
+ // Returns the product in milliwatts (positive = charging, negative = discharging),
+ // or 0 if the service or properties are unavailable.
+ static int mactop_battery_power_mw(void) {
+-    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault,
++    io_service_t svc = IOServiceGetMatchingService(MACH_PORT_NULL,
+                            IOServiceNameMatching("AppleSmartBattery"));
+     if (!svc) return 0;
+ 
+diff --git a/internal/app/ioreport.go b/internal/app/ioreport.go
+index 08c2f74..d134265 100644
+--- a/internal/app/ioreport.go
++++ b/internal/app/ioreport.go
+@@ -4,6 +4,7 @@ package app
+ 
+ import (
+ 	"fmt"
++	"os"
+ )
+ 
+ /*
+@@ -222,7 +223,8 @@ func initSocMetrics() error {
+ 	C.setExpectedCoreCounts(C.int(sysInfo.ECoreCount), C.int(sysInfo.PCoreCount), C.int(sysInfo.SCoreCount))
+ 
+ 	if ret := C.initIOReport(); ret != 0 {
+-		return fmt.Errorf("initIOReport failed with code %d", ret)
++		// A virtual machine has no power reports. The rest of mactop works without them
++		fmt.Fprintf(os.Stderr, "mactop: no power reports on this machine (code %d); power and GPU figures stay at zero\n", ret)
+ 	}
+ 	return nil
+ }
+diff --git a/internal/app/ioreport.m b/internal/app/ioreport.m
+index 363609b..41ba29f 100644
+--- a/internal/app/ioreport.m
++++ b/internal/app/ioreport.m
+@@ -364,7 +364,7 @@ static void loadCpuFrequencies() {
+   io_object_t entry;
+ 
+   CFMutableDictionaryRef matching = IOServiceMatching("AppleARMIODevice");
+-  if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) !=
++  if (IOServiceGetMatchingServices(MACH_PORT_NULL, matching, &iterator) !=
+       kIOReturnSuccess)
+     return;
+ 
+@@ -393,6 +393,15 @@ static void loadCpuFrequencies() {
+           }
+         }
+ 
++        // A12Z (Developer Transition Kit): the tables have no -sram variant
++        if (g_ecpu_freq_count == 0) {
++          CFDataRef eData = (CFDataRef)CFDictionaryGetValue(
++              properties, CFSTR("voltage-states1"));
++          if (eData != NULL) {
++            parseFreqData(eData, g_ecpu_freqs, &g_ecpu_freq_count);
++          }
++        }
++
+         // P-Cluster / S-Cluster (Super cores, M5+): voltage-states5-sram
+         if (g_pcpu_freq_count == 0) {
+           CFDataRef pData = (CFDataRef)CFDictionaryGetValue(
+@@ -402,6 +411,14 @@ static void loadCpuFrequencies() {
+           }
+         }
+ 
++        if (g_pcpu_freq_count == 0) {
++          CFDataRef pData = (CFDataRef)CFDictionaryGetValue(
++              properties, CFSTR("voltage-states5"));
++          if (pData != NULL) {
++            parseFreqData(pData, g_pcpu_freqs, &g_pcpu_freq_count);
++          }
++        }
++
+         // M-Cluster (M5+): voltage-states22-sram or voltage-states23-sram
+         if (g_scpu_freq_count == 0) {
+           CFDataRef mData = (CFDataRef)CFDictionaryGetValue(
+@@ -444,7 +461,7 @@ static void loadGpuFrequencies() {
+   io_object_t entry;
+ 
+   CFMutableDictionaryRef matching = IOServiceMatching("AppleARMIODevice");
+-  if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) !=
++  if (IOServiceGetMatchingServices(MACH_PORT_NULL, matching, &iterator) !=
+       kIOReturnSuccess)
+     return;
+ 
+@@ -1403,7 +1420,7 @@ static CFMutableDictionaryRef copyChannelsWithCLPC(CFDictionaryRef channels,
+   if (bundleOut && bundleOutSize > 0)
+     bundleOut[0] = '\0';
+   io_iterator_t iter = 0;
+-  if (IOServiceGetMatchingServices(kIOMainPortDefault,
++  if (IOServiceGetMatchingServices(MACH_PORT_NULL,
+                                    IOServiceMatching("AppleCLPC"),
+                                    &iter) != KERN_SUCCESS)
+     return NULL;
+@@ -2083,7 +2100,7 @@ void dumpIOReportDebug(void) {
+   printf("\n--- NVMe SMART ---\n");
+   CFMutableDictionaryRef match = IOServiceMatching("IOBlockStorageDevice");
+   io_iterator_t iter;
+-  kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter);
++  kern_return_t kr = IOServiceGetMatchingServices(MACH_PORT_NULL, match, &iter);
+   if (kr == kIOReturnSuccess) {
+     io_service_t svc;
+     int nvmeCount = 0;
+@@ -3547,7 +3564,7 @@ static void readNVMeSMARTTemps(void) {
+   // Match all block storage devices, then filter for NVMe SMART support
+   CFMutableDictionaryRef match = IOServiceMatching("IOBlockStorageDevice");
+   io_iterator_t iter;
+-  kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter);
++  kern_return_t kr = IOServiceGetMatchingServices(MACH_PORT_NULL, match, &iter);
+   if (kr != kIOReturnSuccess) return;
+ 
+   io_service_t svc;
+@@ -3672,7 +3689,7 @@ static int collectAneServices(io_service_t *out, int maxOut) {
+ 
+   CFMutableDictionaryRef matching = IOServiceMatching("H11ANEIn");
+   if (matching == NULL) return 0;
+-  if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) !=
++  if (IOServiceGetMatchingServices(MACH_PORT_NULL, matching, &iterator) !=
+       kIOReturnSuccess) {
+     return 0;
+   }
+@@ -3783,8 +3800,13 @@ static int readAnyAnePowered(io_service_t *svcs, int count) {
+ PowerMetrics samplePowerMetrics(int durationMs) {
+   PowerMetrics metrics = {0};
+ 
++  // A virtual machine has no power reports. Processor use and memory come from elsewhere, so keep the pace and leave
++  // these at zero
++  static int unavailable = 0;
+   if (g_subscription == NULL || g_channels == NULL) {
+-    if (initIOReport() != 0) {
++    if (unavailable || initIOReport() != 0) {
++      unavailable = 1;
++      if (durationMs > 0) usleep((useconds_t)durationMs * 1000);
+       return metrics;
+     }
+   }
+diff --git a/internal/app/native_stats.go b/internal/app/native_stats.go
+index 68ff3b0..03d09c7 100644
+--- a/internal/app/native_stats.go
++++ b/internal/app/native_stats.go
+@@ -408,7 +408,7 @@ static uint64_t sum_gpu_time(CFArrayRef appUsage) {
+ int get_gpu_process_stats(gpu_process_stat_t *stats, int max_stats) {
+     // Find the AGXAccelerator service
+     CFMutableDictionaryRef match = IOServiceMatching("AGXAccelerator");
+-    io_service_t accelerator = IOServiceGetMatchingService(kIOMainPortDefault, match);
++    io_service_t accelerator = IOServiceGetMatchingService(MACH_PORT_NULL, match);
+     if (accelerator == 0) {
+         return 0;
+     }
+@@ -472,7 +472,7 @@ int get_gpu_process_stats(gpu_process_stat_t *stats, int max_stats) {
+ 
+ int get_gpu_core_count() {
+     CFMutableDictionaryRef match = IOServiceMatching("AGXAccelerator");
+-    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, match);
++    io_service_t service = IOServiceGetMatchingService(MACH_PORT_NULL, match);
+     if (service == 0) {
+         return 0;
+     }
+@@ -502,7 +502,7 @@ int get_gpu_core_count() {
+ int get_max_gpu_freq() {
+     CFMutableDictionaryRef match = IOServiceMatching("AppleARMIODevice");
+     io_iterator_t iter;
+-    kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter);
++    kern_return_t kr = IOServiceGetMatchingServices(MACH_PORT_NULL, match, &iter);
+     if (kr != kIOReturnSuccess) {
+         return 0;
+     }
+@@ -642,7 +642,7 @@ int get_thunderbolt_switches(tb_switch_info_t *switches, int max_switches) {
+     // Match generic IOThunderboltSwitch to get both Type5 (host) and Type3 (device)
+     CFMutableDictionaryRef match = IOServiceMatching("IOThunderboltSwitch");
+     io_iterator_t iter;
+-    kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter);
++    kern_return_t kr = IOServiceGetMatchingServices(MACH_PORT_NULL, match, &iter);
+     if (kr != kIOReturnSuccess) {
+         return 0;
+     }
+@@ -721,7 +721,7 @@ typedef struct {
+ int get_usb_devices(usb_device_info_t *devices, int max_devices) {
+     CFMutableDictionaryRef match = IOServiceMatching("IOUSBHostDevice");
+     io_iterator_t iter;
+-    kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter);
++    kern_return_t kr = IOServiceGetMatchingServices(MACH_PORT_NULL, match, &iter);
+     if (kr != kIOReturnSuccess) {
+         return 0;
+     }
+@@ -759,7 +759,7 @@ typedef struct {
+ int get_storage_devices(storage_device_info_t *devices, int max_devices) {
+     CFMutableDictionaryRef match = IOServiceMatching("IOMedia");
+     io_iterator_t iter;
+-    kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter);
++    kern_return_t kr = IOServiceGetMatchingServices(MACH_PORT_NULL, match, &iter);
+     if (kr != kIOReturnSuccess) {
+         return 0;
+     }
+diff --git a/internal/app/power_source.go b/internal/app/power_source.go
+index 812a665..5cffd9d 100644
+--- a/internal/app/power_source.go
++++ b/internal/app/power_source.go
+@@ -42,7 +42,7 @@ static int mactop_read_source_type(char *out, int out_len) {
+ }
+ 
+ static int mactop_read_external_connected(void) {
+-    io_service_t bat = IOServiceGetMatchingService(kIOMainPortDefault,
++    io_service_t bat = IOServiceGetMatchingService(MACH_PORT_NULL,
+                          IOServiceNameMatching("AppleSmartBattery"));
+     if (!bat)
+         return 0;
+@@ -62,7 +62,7 @@ static void mactop_read_adapter(long long *watts, char *desc, int desc_len) {
+     if (desc && desc_len > 0)
+         desc[0] = '\0';
+ 
+-    io_service_t bat = IOServiceGetMatchingService(kIOMainPortDefault,
++    io_service_t bat = IOServiceGetMatchingService(MACH_PORT_NULL,
+                          IOServiceNameMatching("AppleSmartBattery"));
+     if (!bat)
+         return;
+diff --git a/internal/app/smc.c b/internal/app/smc.c
+index 65f7445..ba7c0dc 100644
+--- a/internal/app/smc.c
++++ b/internal/app/smc.c
+@@ -120,7 +120,7 @@ io_connect_t SMCOpen(void) {
+   io_connect_t conn = 0;
+ 
+   CFMutableDictionaryRef matchingDictionary = IOServiceMatching("AppleSMC");
+-  result = IOServiceGetMatchingServices(kIOMainPortDefault, matchingDictionary,
++  result = IOServiceGetMatchingServices(MACH_PORT_NULL, matchingDictionary,
+                                         &iterator);
+   if (result != kIOReturnSuccess) {
+     return 0;

@@ -70,6 +70,9 @@ The apps of 20A2261g keep their old icons.
 
 Real kits still work. A lot of new software does not run on them. Compilers now build for the M1, and an A12Z stops the program at
 the first instruction that it does not know. The system also ends at macOS 11.2.3. If you have the source code, you can fix both.
+Without it, [a script](skills/port-to-dtk/references/closed-source.md) can change a copy of the finished app. Small apps
+often start this way, and large new ones often do not. The page says what to expect for each kind.
+Apps for iPhone and iPad that support iOS 14 can start too, unless the App Store has encrypted them.
 
 **[The porting guide](skills/port-to-dtk/SKILL.md)** says how, for C, C++, Swift, Rust, Go and web apps. It comes from two apps that we
 brought to a real kit, and from tests on the virtual one. Its checker finds
@@ -87,6 +90,26 @@ mkdir -p ~/.claude/skills && cp -R el1even/skills/port-to-dtk ~/.claude/skills/
 ```
 
 Then say: "Port this app to the DTK."
+
+### Take a real kit online
+
+Owners report that since December 2024, a kit that has been erased cannot be activated again. So **never erase yours**. We know of no kit that
+stopped working because it went online. If you still do not want yours to talk to Apple, copy
+[dtk-guard.sh](guest/dtk-guard.sh) to it:
+
+```bash
+sudo ./dtk-guard.sh on
+```
+
+It blocks every address that Apple owns. The App Store, iCloud, iMessage and Apple's security updates stop working too.
+`on --names` blocks only activation, software updates and diagnostic reports. `status` shows what is blocked, and `off`
+removes the block.
+
+It does not work in recovery mode. To cover that, block the names from `./dtk-guard.sh hosts` in your router. A proxy
+or VPN gets around both. We have tested the script on the virtual kit only.
+
+To see the clock speed and power of the A12Z, there are [patches for mactop, macmon, pumas and asitop](monitors). A script there helps
+other programs that read the report of `powermetrics`.
 
 ## Install
 
@@ -230,8 +253,8 @@ Not like the real one:
 
 - Atomic operations on data that is not aligned work here, and fail on an A12Z.
 - Filtering of 32-bit floating-point textures works, although Metal says that it does not.
-- A page of memory that a program uses as code and as data at the same time can keep newer
-  instructions.
+- A page of memory that a program uses as code and as data, and changes thousands of times a second, can
+  keep newer instructions for a moment.
 - The speed is that of your Mac. There is no Secure Enclave of an A12Z either.
 - `--vz` does not work with it.
 

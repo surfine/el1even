@@ -26,5 +26,10 @@ if [ ! -e /System/Volumes/Preboot/*/var/db/.com.apple.templatemigration ]; then
         [ ! -e $f ] || chflags -R restricted $f
     done
 fi
+# Core Animation compresses the pictures of apps on all but a few Apple chips. The virtual graphics card cannot read
+# them, and an app that draws with Metal through SwiftUI then stops.
+global=$data/Library/Preferences/.GlobalPreferences.plist
+PlistBuddy -c "Add :CAEnableIOSurfaceCompression bool false" $global >/dev/null 2>&1
+chown 0:0 $global && chmod 644 $global
 rm -rf /System/Volumes/Preboot/VMSetup
 finish "done"

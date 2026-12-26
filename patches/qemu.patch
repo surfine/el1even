@@ -1845,10 +1845,10 @@ index 0000000..46a30e8
 +#endif
 diff --git a/target/arm/hvf/isa-filter.c b/target/arm/hvf/isa-filter.c
 new file mode 100644
-index 0000000..110a80d
+index 0000000..0000001
 --- /dev/null
 +++ b/target/arm/hvf/isa-filter.c
-@@ -0,0 +1,452 @@
+@@ -0,0 +1,516 @@
 +/*
 + * Show the guest an older processor: -accel hvf,isa=a12z
 + *
@@ -1862,8 +1862,9 @@ index 0000000..110a80d
 + * signatures and data stay as they are.
 + *
 + * If a page is code and data at the same time and changes too often between
-+ * the two, it runs without the filter. A program then finds an instruction
-+ * that it should not, but never wrong data.
++ * the two, it runs without the filter for a second, or for good if it belongs
++ * to the libraries of macOS. A program can then find an instruction that it
++ * should not, but never wrong data.
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -1873,6 +1874,7 @@ index 0000000..110a80d
 +#include "qemu/memalign.h"
 +#include "qemu/error-report.h"
 +#include "qemu/thread.h"
++#include "qemu/units.h"
 +#include "qemu/timer.h"
 +#include "system/hvf.h"
 +#include "system/hvf_int.h"
@@ -1891,8 +1893,10 @@ index 0000000..110a80d
 +};
 +
 +#define READS_BEFORE_CHANGE 32
-+#define CHANGES_PER_SECOND  64
++#define CHANGES_PER_SECOND  64      /* of a page of the libraries */
++#define CHANGES_OF_PROGRAM  4096    /* slow, but correct for longer */
 +#define SAME_FAULTS         16
++#define OPEN_NS             NANOSECONDS_PER_SECOND
 +
 +typedef struct FilteredPage {
 +    void *copy;
@@ -1910,6 +1914,8 @@ index 0000000..110a80d
 +    uint64_t size;
 +    size_t page;
 +    GHashTable *filtered;
++    GArray *open;           /* pages in PAGE_OPEN */
++    int64_t open_until;
 +    unsigned long first[BITS_TO_LONGS(0x10000)];
 +    uint64_t scans, found, changes, reads, opened;
 +} filter;
@@ -2033,7 +2039,13 @@ index 0000000..110a80d
 +    qatomic_set(&filter.state[i], PAGE_DATA);
 +}
 +
-+static void make_open(uint64_t i)
++/* macOS keeps the libraries of the system in one place in every program */
++static bool in_libraries(uint64_t va)
++{
++    return va - 0x180000000 < 4 * GiB;
++}
++
++static void make_open(uint64_t i, uint64_t va)
 +{
 +    hv_memory_flags_t flags = HV_MEMORY_READ | HV_MEMORY_EXEC;
 +
@@ -2044,10 +2056,39 @@ index 0000000..110a80d
 +    }
 +    filter.opened++;
 +    qatomic_set(&filter.state[i], PAGE_OPEN);
++    if (in_libraries(va)) {
++        return;         /* made for the A12Z too, so they can stay like this */
++    }
++    if (!filter.open->len) {
++        filter.open_until = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + OPEN_NS;
++    }
++    g_array_append_val(filter.open, i);
++}
++
++/* The next use as code searches these pages again */
++static void close_pages(void)
++{
++    if (!filter.open->len ||
++        qemu_clock_get_ns(QEMU_CLOCK_REALTIME) < filter.open_until) {
++        return;
++    }
++    for (guint n = 0; n < filter.open->len; n++) {
++        uint64_t i = g_array_index(filter.open, uint64_t, n);
++        FilteredPage *p = g_hash_table_lookup(filter.filtered,
++                                              GUINT_TO_POINTER(i));
++
++        if (p) {
++            p->changes = 0;
++        }
++        if (filter.state[i] == PAGE_OPEN) {
++            make_data(i, false);
++        }
++    }
++    g_array_set_size(filter.open, 0);
 +}
 +
 +/* The guest wants to execute a page of data */
-+static void make_code(uint64_t i)
++static void make_code(uint64_t i, uint64_t va)
 +{
 +    uint32_t *mem = (uint32_t *)(filter.host + i * filter.page), *copy;
 +    size_t n = filter.page / 4, first = n;
@@ -2077,8 +2118,9 @@ index 0000000..110a80d
 +        filter.found++;
 +    }
 +    p->reads = 0;
-+    if (p->changes > CHANGES_PER_SECOND) {
-+        make_open(i);
++    if (p->changes > (in_libraries(va) ? CHANGES_PER_SECOND
++                                       : CHANGES_OF_PROGRAM)) {
++        make_open(i, va);
 +        return;
 +    }
 +    copy = p->copy;
@@ -2111,6 +2153,17 @@ index 0000000..110a80d
 +    }
 +}
 +
++/*
++ * The kernel reads the instruction before it tells a program that the
++ * processor does not know it. Signature checks and debuggers read whole pages.
++ * Such reads say nothing about the word. Data between functions is near the
++ * code that uses it, or both are in the libraries of the system.
++ */
++static bool is_own_data(uint64_t va, uint64_t pc)
++{
++    return va - pc + MiB < 2 * MiB || (in_libraries(va) && in_libraries(pc));
++}
++
 +static bool too_many_reads(uint64_t i)
 +{
 +    FilteredPage *p = g_hash_table_lookup(filter.filtered, GUINT_TO_POINTER(i));
@@ -2137,9 +2190,9 @@ index 0000000..110a80d
 +    bool write = !insn && !cm && !ptw && FIELD_EX32(syndrome, DABORT_ISS, WNR);
 +    bool isv = !insn && FIELD_EX32(syndrome, DABORT_ISS, ISV);
 +    HVFFilterResult result = HVF_FILTER_RETRY;
-+    uint64_t i = (ipa - filter.gpa) / filter.page, pc;
++    uint64_t i = (ipa - filter.gpa) / filter.page, pc, cpsr, va;
 +    AccelCPUState *a = cpu->accel;
-+    bool stuck, emulate = false;
++    bool stuck, el1, fetch, emulate = false;
 +    hv_return_t ret;
 +    uint32_t opcode;
 +    uint8_t state;
@@ -2150,12 +2203,19 @@ index 0000000..110a80d
 +
 +    ret = hv_vcpu_get_reg(a->fd, HV_REG_PC, &pc);
 +    assert_hvf_ok(ret);
++    ret = hv_vcpu_get_reg(a->fd, HV_REG_CPSR, &cpsr);
++    assert_hvf_ok(ret);
++    va = a->exit->exception.virtual_address;
++    el1 = extract64(cpsr, 2, 2) == 1;
++    /* The kernel reads a program's memory: most likely an instruction */
++    fetch = el1 && !extract64(va, 55, 1);
 +
 +    qemu_mutex_lock(&filter.lock);
++    close_pages();
 +    state = filter.state[i];
 +    if (insn) {
 +        if (state == PAGE_DATA) {
-+            make_code(i);
++            make_code(i, va);
 +        }
 +        goto out;
 +    }
@@ -2173,7 +2233,7 @@ index 0000000..110a80d
 +    }
 +    if (cm || ptw) {
 +        if (stuck) {
-+            make_open(i);
++            make_open(i, va);
 +        } else {
 +            make_data(i, true);
 +            a->filter_same++;
@@ -2186,8 +2246,11 @@ index 0000000..110a80d
 +        }
 +    } else if (state == PAGE_FILTERED) {
 +        filter.reads++;
-+        read_as_data(i, (ipa - gpa_of(i)) / 4);
-+        emulate = stuck || !too_many_reads(i);
++        if (is_own_data(va, pc)) {
++            read_as_data(i, (ipa - gpa_of(i)) / 4);
++        }
++        /* These come once for each exception and must not open the page */
++        emulate = stuck || fetch || !too_many_reads(i);
 +        if (!emulate) {
 +            filter.changes++;
 +            make_data(i, false);
@@ -2205,7 +2268,7 @@ index 0000000..110a80d
 +        if (!arm_emulate_isv0_mmio(cpu, ipa, true, &opcode)) {
 +            qemu_mutex_lock(&filter.lock);
 +            if (stuck) {
-+                make_open(i);
++                make_open(i, va);
 +            } else {
 +                make_data(i, true);
 +                a->filter_same++;
@@ -2253,6 +2316,7 @@ index 0000000..110a80d
 +    filter.size = size;
 +    filter.page = qemu_real_host_page_size();
 +    filter.filtered = g_hash_table_new(NULL, NULL);
++    filter.open = g_array_new(false, false, sizeof(uint64_t));
 +    for (uint32_t hi = 0; hi < 0x10000; hi++) {
 +        for (int i = 0; i < ARRAY_SIZE(isa_after_a12z); i++) {
 +            if (((hi << 16) & isa_after_a12z[i].mask) ==

@@ -1,0 +1,96 @@
+# https://github.com/vladkens/macmon 73d58f51f609cc7c4285440a76e931dfd20f3e11
+diff --git a/src/metrics.rs b/src/metrics.rs
+index 432fe20..ab7fb0a 100644
+--- a/src/metrics.rs
++++ b/src/metrics.rs
+@@ -853,6 +853,7 @@ impl Sampler {
+     let mut chip_power = PowerSources::default();
+     let mut media_power = PowerSources::default();
+     let mut pmp_cpu = Vec::new();
++    let mut typed_cpu_watts = 0.0;
+ 
+     // Keep this channel handling in sync with ioreport_channels_filter.
+     for x in sample {
+@@ -883,6 +884,10 @@ impl Sampler {
+           c if c.ends_with("CPU Energy") => {
+             cpu_power.add_energy_model(cfio_watts(x.item, &x.unit, dt)?);
+           }
++          // names that powermetrics of macOS 11 also reads, for a chip without "… CPU Energy"
++          "eCPUs Energy" | "pCPUs Energy" => {
++            typed_cpu_watts += cfio_watts(x.item, &x.unit, dt)?;
++          }
+           // same pattern next keys: "ANE" for Basic, "ANE0" for Max, "ANE0_{}" for Ultra
+           c if c.starts_with("ANE") => {
+             ane_power.add_energy_model(cfio_watts(x.item, &x.unit, dt)?);
+@@ -927,6 +932,9 @@ impl Sampler {
+       }
+     }
+ 
++    if cpu_power.energy_model.is_none() && typed_cpu_watts > 0.0 {
++      cpu_power.add_energy_model(typed_cpu_watts);
++    }
+     cpu_power.pmp = fallback::pmp_cpu_watts(&pmp_cpu);
+     rs.cpu_power = cpu_power
+       .watts(self.force_clpc)
+diff --git a/src/shared.rs b/src/shared.rs
+index 23e535f..1c4c677 100644
+--- a/src/shared.rs
++++ b/src/shared.rs
+@@ -50,6 +50,7 @@ pub(crate) fn ioreport_channels_filter(
+   if group == "Energy Model" {
+     return channel == "GPU Energy"
+       || channel.ends_with("CPU Energy")
++      || matches!(channel, "eCPUs Energy" | "pCPUs Energy")
+       || channel.starts_with("ANE")
+       || channel.starts_with("DRAM")
+       || channel.starts_with("DCS")
+diff --git a/src/sources.rs b/src/sources.rs
+index 00a2544..59b94f8 100644
+--- a/src/sources.rs
++++ b/src/sources.rs
+@@ -910,10 +910,16 @@ fn cpu_freqs(item: CFDictionaryRef, key: &str, is_ecpu: bool, scale: u32) -> Opt
+   if let Some((_, freqs)) = get_dvfs_mhz(item, key) {
+     return Some(to_mhz(freqs, scale));
+   }
+-  let (ecpu_key, pcpu_key) = parse_acc_clusters_from(item)?;
+-  let key = if is_ecpu { ecpu_key } else { pcpu_key };
+-  let (_, freqs) = get_dvfs_mhz(item, &key)?;
+-  Some(to_mhz(freqs, scale))
++  if let Some((ecpu_key, pcpu_key)) = parse_acc_clusters_from(item) {
++    let key = if is_ecpu { ecpu_key } else { pcpu_key };
++    if let Some((_, freqs)) = get_dvfs_mhz(item, &key) {
++      return Some(to_mhz(freqs, scale));
++    }
++  }
++  // A12Z (Developer Transition Kit): the tables have no "-sram" variant. Elsewhere this one can
++  // be all zeros, which is no table.
++  let (_, freqs) = get_dvfs_mhz(item, key.strip_suffix("-sram")?)?;
++  freqs.iter().any(|&x| x > 0).then(|| to_mhz(freqs, scale))
+ }
+ 
+ // Parse "proc T:P:E" (macOS 15), "proc T:P_or_S:E:M" (macOS 26) or "proc T:S:P:E" (macOS 27)
+@@ -1063,7 +1069,9 @@ pub(crate) fn tiers_from_perflevels(
+ }
+ 
+ fn cpu_tier_counts(chip_name: &str) -> Option<CpuTiers> {
+-  let nperflevels = sysctl_u32("hw.nperflevels")?;
++  let Some(nperflevels) = sysctl_u32("hw.nperflevels") else {
++    return tiers_from_cluster_types(&cpu_cluster_types().ok()?);
++  };
+   let perflevel_cores = (0..nperflevels)
+     .map(|i| sysctl_u32(&format!("hw.perflevel{i}.physicalcpu")))
+     .collect::<Option<Vec<_>>>()?;
+@@ -1072,6 +1080,13 @@ fn cpu_tier_counts(chip_name: &str) -> Option<CpuTiers> {
+   tiers_from_perflevels(&perflevel_cores, &perflevel_names, chip_name)
+ }
+ 
++/// Core counts on macOS 11, which has no `hw.nperflevels`, from the `cluster-type` of each core.
++fn tiers_from_cluster_types(types: &[String]) -> Option<CpuTiers> {
++  let count = |kind: &str| types.iter().filter(|x| *x == kind).count();
++  let (e, p) = (count("E"), count("P"));
++  (e > 0 && p > 0 && e + p == types.len()).then(|| vec![(e as u8, "E"), (p as u8, "P")])
++}
++
+ /// Read hardware descriptor fields via sysctl and IORegistry only (no subprocess).
+ pub(crate) fn hw_native() -> WithError<HwInfo> {
+   let chip_name = sysctl_str("machdep.cpu.brand_string").ok_or("Failed to read chip name")?;

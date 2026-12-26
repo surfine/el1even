@@ -1,0 +1,974 @@
+# https://github.com/graelo/pumas f27d5dbe403435ebc293056f7907c026d6d66033
+diff --git a/crates/pumas-collector/src/metrics.rs b/crates/pumas-collector/src/metrics.rs
+index 06c3910..0db271c 100644
+--- a/crates/pumas-collector/src/metrics.rs
++++ b/crates/pumas-collector/src/metrics.rs
+@@ -154,10 +154,10 @@ impl From<plist_parsing::Metrics> for Metrics {
+ 
+         let gpu = GpuMetrics::from(&value.gpu);
+ 
+-        let cpu_w = (value.processor.cpu_mj as f64 / interval_sec / 1e3) as f32;
++        let cpu_w = (value.processor.cpu_mj() / interval_sec / 1e3) as f32;
+         let gpu_w = (value.processor.gpu_mj as f64 / interval_sec / 1e3) as f32;
+         let ane_w = (value.processor.ane_mj as f64 / interval_sec / 1e3) as f32;
+-        let package_w = value.processor.package_mw / 1e3;
++        let package_w = (value.processor.package_mw(interval_sec) / 1e3) as f32;
+ 
+         let consumption = PowerConsumption {
+             cpu_w,
+@@ -308,6 +308,22 @@ impl From<sysinfo::MemoryMetrics> for MemoryMetrics {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn test_powermetrics_a12z_macos11() {
++        // The numbers that a Developer Transition Kit reported, with the keys of macOS 11.2.3.
++        let content =
++            std::fs::read_to_string("./tests/data/powermetrics-output-a12z-macos11.xml").unwrap();
++        let metrics = Metrics::from_bytes(content.as_bytes()).unwrap();
++        assert_eq!(metrics.e_clusters[0].cpus.len(), 4);
++        assert_eq!(metrics.p_clusters[0].cpus.len(), 4);
++        assert_eq!(metrics.p_clusters[0].freq_mhz, 738.0);
++        let power = &metrics.consumption;
++        assert!((power.cpu_w - 0.164).abs() < 0.001);
++        assert!((power.gpu_w - 0.024).abs() < 0.001);
++        assert!((power.ane_w - 0.006).abs() < 0.001);
++        assert!((power.package_w - 0.535).abs() < 0.001);
++    }
++
+     #[test]
+     fn test_powermetrics() {
+         let content = std::fs::read_to_string("./tests/data/powermetrics-output-m1.xml")
+diff --git a/crates/pumas-collector/src/modules/powermetrics/plist_parsing.rs b/crates/pumas-collector/src/modules/powermetrics/plist_parsing.rs
+index c04e60a..b49cc1d 100644
+--- a/crates/pumas-collector/src/modules/powermetrics/plist_parsing.rs
++++ b/crates/pumas-collector/src/modules/powermetrics/plist_parsing.rs
+@@ -33,14 +33,43 @@ pub(crate) struct ProcessorMetrics {
+     #[serde(rename = "ane_energy")]
+     pub(crate) ane_mj: u16,
+     /// Energy consumed by the CPU in mJ over the sampling period.
+-    #[serde(rename = "cpu_energy")]
+-    pub(crate) cpu_mj: u32,
++    ///
++    /// macOS 11 has no such key: see `cpu_mj()`.
++    #[serde(rename = "cpu_energy", default)]
++    cpu_mj: Option<u32>,
++    /// Energy consumed by all clusters in mJ over the sampling period, on macOS 11.
++    #[serde(rename = "total_energy", default)]
++    clusters_mj: Option<u32>,
+     /// Energy consumed by the GPU in mJ over the sampling period.
+-    #[serde(rename = "gpu_energy")]
++    #[serde(rename = "gpu_energy", default)]
+     pub(crate) gpu_mj: u32,
+     /// Average power consumed by the package in mW over the sampling period.
+-    #[serde(rename = "combined_power")]
+-    pub(crate) package_mw: f32,
++    ///
++    /// macOS 11 gives the energy instead: see `package_mw()`.
++    #[serde(rename = "combined_power", default)]
++    package_mw: Option<f32>,
++    /// Energy consumed by the package in mJ over the sampling period, on macOS 11.
++    #[serde(rename = "package_energy", default)]
++    package_mj: Option<u32>,
++}
++
++impl ProcessorMetrics {
++    /// Energy consumed by the CPU in mJ over the sampling period.
++    pub(crate) fn cpu_mj(&self) -> f64 {
++        f64::from(self.cpu_mj.or(self.clusters_mj).unwrap_or(0))
++    }
++
++    /// Average power consumed by the package in mW.
++    pub(crate) fn package_mw(&self, interval_sec: f64) -> f64 {
++        match (self.package_mw, self.package_mj) {
++            (Some(mw), _) => f64::from(mw),
++            (None, Some(mj)) => f64::from(mj) / interval_sec,
++            (None, None) => {
++                (self.cpu_mj() + f64::from(self.gpu_mj) + f64::from(self.ane_mj))
++                    / interval_sec
++            }
++        }
++    }
+ }
+ 
+ /// Metrics for a single CPU cluster. The metrics are averaged over the sampling period and all
+@@ -194,9 +223,9 @@ mod tests {
+         assert_eq!(c1.cpus[3].freq_mhz(), 1015.09);
+ 
+         assert_eq!(pm.processor.ane_mj, 0);
+-        assert_eq!(pm.processor.cpu_mj, 89);
++        assert_eq!(pm.processor.cpu_mj.unwrap(), 89);
+         assert_eq!(pm.processor.gpu_mj, 31);
+-        assert_eq!(pm.processor.package_mw, 59.4301);
++        assert_eq!(pm.processor.package_mw.unwrap(), 59.4301);
+ 
+         assert_eq!(&pm.thermal_pressure[..], "Nominal");
+ 
+@@ -278,9 +307,9 @@ mod tests {
+         assert_eq!(c1.cpus[3].freq_mhz(), 3160.17);
+ 
+         assert_eq!(pm.processor.ane_mj, 0);
+-        assert_eq!(pm.processor.cpu_mj, 855);
++        assert_eq!(pm.processor.cpu_mj.unwrap(), 855);
+         assert_eq!(pm.processor.gpu_mj, 72607);
+-        assert_eq!(pm.processor.package_mw, 71759.8);
++        assert_eq!(pm.processor.package_mw.unwrap(), 71759.8);
+ 
+         assert_eq!(&pm.thermal_pressure[..], "Nominal");
+ 
+diff --git a/crates/pumas-collector/src/modules/soc.rs b/crates/pumas-collector/src/modules/soc.rs
+index 964503b..bc72776 100644
+--- a/crates/pumas-collector/src/modules/soc.rs
++++ b/crates/pumas-collector/src/modules/soc.rs
+@@ -101,9 +101,30 @@ fn cpu_info() -> Result<(String, u16, u16, u16)> {
+     let output = process::Command::new(binary).args(args).output()?;
+     let buffer = String::from_utf8(output.stdout)?;
+ 
++    // macOS 11 has no hw.perflevel: count the cores of each cluster type instead
++    if buffer.lines().count() < 4 {
++        let output = process::Command::new("/usr/sbin/ioreg")
++            .args(["-p", "IODeviceTree", "-l", "-w0"])
++            .output()?;
++        let (e, p) = parse_cluster_types(&String::from_utf8_lossy(&output.stdout));
++        let head = buffer.lines().take(2).collect::<Vec<_>>().join("\n");
++        return parse_cpu_info(&format!("{head}\n{p}\n{e}\n"));
++    }
++
+     parse_cpu_info(&buffer)
+ }
+ 
++/// Number of efficiency and performance cores in the text of `ioreg`.
++fn parse_cluster_types(text: &str) -> (usize, usize) {
++    let count = |types: [&str; 3]| {
++        text.lines()
++            .filter_map(|line| line.split_once("\"cluster-type\" = <")?.1.strip_suffix('>'))
++            .filter(|value| types.contains(value))
++            .count()
++    };
++    (count(["\"E\"", "45", "4500"]), count(["\"P\"", "50", "5000"]))
++}
++
+ fn parse_cpu_info(buffer: &str) -> Result<(String, u16, u16, u16)> {
+     let mut iter = buffer.split('\n');
+ 
+@@ -142,7 +163,8 @@ fn gpu_info() -> Result<u16> {
+     let output = process::Command::new(binary).args(args).output()?;
+     let buffer = String::from_utf8(output.stdout)?;
+ 
+-    parse_gpu_info(&buffer)
++    // The report of macOS 11 has no number of cores for the A12Z
++    parse_gpu_info(&buffer).or(Ok(0))
+ }
+ 
+ fn parse_gpu_info(buffer: &str) -> Result<u16> {
+@@ -165,6 +187,12 @@ fn parse_gpu_info(buffer: &str) -> Result<u16> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn cluster_types_of_macos11() {
++        let text = "| \"cluster-type\" = <\"E\">\n| \"cluster-type\" = <\"E\">\n| \"cluster-type\" = <\"P\">\n";
++        assert_eq!(parse_cluster_types(text), (2, 1));
++    }
++
+     #[test]
+     fn parse_cpu_info_ok() {
+         let buffer = "Apple M1\n8\n4\n4\n";
+diff --git a/crates/pumas-collector/tests/data/powermetrics-output-a12z-macos11.xml b/crates/pumas-collector/tests/data/powermetrics-output-a12z-macos11.xml
+new file mode 100644
+index 0000000..573c1b0
+--- /dev/null
++++ b/crates/pumas-collector/tests/data/powermetrics-output-a12z-macos11.xml
+@@ -0,0 +1,792 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++	<key>elapsed_ns</key>
++	<integer>5010530000</integer>
++	<key>hw_model</key>
++	<string>ADP3,2</string>
++	<key>kern_osversion</key>
++	<string>20D91</string>
++	<key>thermal_pressure</key>
++	<string>Nominal</string>
++	<key>processor</key>
++	<dict>
++		<key>clusters</key>
++		<array>
++			<dict>
++				<key>name</key>
++				<string>E-Cluster</string>
++				<key>power</key>
++				<integer>81</integer>
++				<key>freq_hz</key>
++				<real>1136000000.0</real>
++				<key>idle_ns</key>
++				<integer>1810304489</integer>
++				<key>idle_ratio</key>
++				<real>0.3613</real>
++				<key>dvfm_states</key>
++				<array>
++					<dict>
++						<key>freq</key>
++						<integer>528</integer>
++						<key>used_ns</key>
++						<integer>2505265</integer>
++						<key>used_ratio</key>
++						<real>0.0005</real>
++					</dict>
++					<dict>
++						<key>freq</key>
++						<integer>804</integer>
++						<key>used_ns</key>
++						<integer>1152421900</integer>
++						<key>used_ratio</key>
++						<real>0.23</real>
++					</dict>
++					<dict>
++						<key>freq</key>
++						<integer>1056</integer>
++						<key>used_ns</key>
++						<integer>701474200</integer>
++						<key>used_ratio</key>
++						<real>0.14</real>
++					</dict>
++					<dict>
++						<key>freq</key>
++						<integer>1308</integer>
++						<key>used_ns</key>
++						<integer>651368900</integer>
++						<key>used_ratio</key>
++						<real>0.13</real>
++					</dict>
++					<dict>
++						<key>freq</key>
++						<integer>1572</integer>
++						<key>used_ns</key>
++						<integer>751579500</integer>
++						<key>used_ratio</key>
++						<real>0.15</real>
++					</dict>
++				</array>
++				<key>cpus</key>
++				<array>
++					<dict>
++						<key>cpu</key>
++						<integer>0</integer>
++						<key>freq_hz</key>
++						<real>1108000000.0</real>
++						<key>idle_ns</key>
++						<integer>3540440498</integer>
++						<key>idle_ratio</key>
++						<real>0.7066</real>
++						<key>dvfm_states</key>
++						<array>
++							<dict>
++								<key>freq</key>
++								<integer>528</integer>
++								<key>used_ns</key>
++								<integer>1002106</integer>
++								<key>used_ratio</key>
++								<real>0.0002</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>804</integer>
++								<key>used_ns</key>
++								<integer>601263600</integer>
++								<key>used_ratio</key>
++								<real>0.12</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1056</integer>
++								<key>used_ns</key>
++								<integer>305642330</integer>
++								<key>used_ratio</key>
++								<real>0.061</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1308</integer>
++								<key>used_ns</key>
++								<integer>270568620</integer>
++								<key>used_ratio</key>
++								<real>0.054</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1572</integer>
++								<key>used_ns</key>
++								<integer>305642330</integer>
++								<key>used_ratio</key>
++								<real>0.061</real>
++							</dict>
++						</array>
++					</dict>
++					<dict>
++						<key>cpu</key>
++						<integer>1</integer>
++						<key>freq_hz</key>
++						<real>1127000000.0</real>
++						<key>idle_ns</key>
++						<integer>3626621614</integer>
++						<key>idle_ratio</key>
++						<real>0.7238</real>
++						<key>dvfm_states</key>
++						<array>
++							<dict>
++								<key>freq</key>
++								<integer>528</integer>
++								<key>used_ns</key>
++								<integer>1503159</integer>
++								<key>used_ratio</key>
++								<real>0.0003</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>804</integer>
++								<key>used_ns</key>
++								<integer>551158300</integer>
++								<key>used_ratio</key>
++								<real>0.11</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1056</integer>
++								<key>used_ns</key>
++								<integer>270568620</integer>
++								<key>used_ratio</key>
++								<real>0.054</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1308</integer>
++								<key>used_ns</key>
++								<integer>265558090</integer>
++								<key>used_ratio</key>
++								<real>0.053</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1572</integer>
++								<key>used_ns</key>
++								<integer>320673920</integer>
++								<key>used_ratio</key>
++								<real>0.064</real>
++							</dict>
++						</array>
++					</dict>
++					<dict>
++						<key>cpu</key>
++						<integer>2</integer>
++						<key>freq_hz</key>
++						<real>1126000000.0</real>
++						<key>idle_ns</key>
++						<integer>3905708135</integer>
++						<key>idle_ratio</key>
++						<real>0.7795000000000001</real>
++						<key>dvfm_states</key>
++						<array>
++							<dict>
++								<key>freq</key>
++								<integer>528</integer>
++								<key>used_ns</key>
++								<integer>501053</integer>
++								<key>used_ratio</key>
++								<real>0.0001</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>804</integer>
++								<key>used_ns</key>
++								<integer>410863460</integer>
++								<key>used_ratio</key>
++								<real>0.082</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1056</integer>
++								<key>used_ns</key>
++								<integer>230484380</integer>
++								<key>used_ratio</key>
++								<real>0.046</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1308</integer>
++								<key>used_ns</key>
++								<integer>225473850</integer>
++								<key>used_ratio</key>
++								<real>0.045</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1572</integer>
++								<key>used_ns</key>
++								<integer>240505440</integer>
++								<key>used_ratio</key>
++								<real>0.048</real>
++							</dict>
++						</array>
++					</dict>
++					<dict>
++						<key>cpu</key>
++						<integer>3</integer>
++						<key>freq_hz</key>
++						<real>1132000000.0</real>
++						<key>idle_ns</key>
++						<integer>3672217437</integer>
++						<key>idle_ratio</key>
++						<real>0.7329000000000001</real>
++						<key>dvfm_states</key>
++						<array>
++							<dict>
++								<key>freq</key>
++								<integer>528</integer>
++								<key>used_ns</key>
++								<integer>501053</integer>
++								<key>used_ratio</key>
++								<real>0.0001</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>804</integer>
++								<key>used_ns</key>
++								<integer>445937170</integer>
++								<key>used_ratio</key>
++								<real>0.089</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1056</integer>
++								<key>used_ns</key>
++								<integer>325684450</integer>
++								<key>used_ratio</key>
++								<real>0.065</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1308</integer>
++								<key>used_ns</key>
++								<integer>290610740</integer>
++								<key>used_ratio</key>
++								<real>0.058</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1572</integer>
++								<key>used_ns</key>
++								<integer>275579150</integer>
++								<key>used_ratio</key>
++								<real>0.055</real>
++							</dict>
++						</array>
++					</dict>
++				</array>
++			</dict>
++			<dict>
++				<key>name</key>
++				<string>P-Cluster</string>
++				<key>power</key>
++				<integer>78</integer>
++				<key>freq_hz</key>
++				<real>738000000.0</real>
++				<key>idle_ns</key>
++				<integer>3096006487</integer>
++				<key>idle_ratio</key>
++				<real>0.6179</real>
++				<key>dvfm_states</key>
++				<array>
++					<dict>
++						<key>freq</key>
++						<integer>504</integer>
++						<key>used_ns</key>
++						<integer>1302737800</integer>
++						<key>used_ratio</key>
++						<real>0.26</real>
++					</dict>
++					<dict>
++						<key>freq</key>
++						<integer>804</integer>
++						<key>used_ns</key>
++						<integer>310652860</integer>
++						<key>used_ratio</key>
++						<real>0.062</real>
++					</dict>
++					<dict>
++						<key>freq</key>
++						<integer>1176</integer>
++						<key>used_ns</key>
++						<integer>165347490</integer>
++						<key>used_ratio</key>
++						<real>0.033</real>
++					</dict>
++					<dict>
++						<key>freq</key>
++						<integer>1704</integer>
++						<key>used_ns</key>
++						<integer>75157950</integer>
++						<key>used_ratio</key>
++						<real>0.015</real>
++					</dict>
++					<dict>
++						<key>freq</key>
++						<integer>2136</integer>
++						<key>used_ns</key>
++						<integer>14029484</integer>
++						<key>used_ratio</key>
++						<real>0.0028</real>
++					</dict>
++					<dict>
++						<key>freq</key>
++						<integer>2316</integer>
++						<key>used_ns</key>
++						<integer>5010530</integer>
++						<key>used_ratio</key>
++						<real>0.001</real>
++					</dict>
++					<dict>
++						<key>freq</key>
++						<integer>2376</integer>
++						<key>used_ns</key>
++						<integer>6012636</integer>
++						<key>used_ratio</key>
++						<real>0.0012</real>
++					</dict>
++					<dict>
++						<key>freq</key>
++						<integer>2436</integer>
++						<key>used_ns</key>
++						<integer>501053</integer>
++						<key>used_ratio</key>
++						<real>0.0001</real>
++					</dict>
++					<dict>
++						<key>freq</key>
++						<integer>2496</integer>
++						<key>used_ns</key>
++						<integer>55115830</integer>
++						<key>used_ratio</key>
++						<real>0.011</real>
++					</dict>
++				</array>
++				<key>cpus</key>
++				<array>
++					<dict>
++						<key>cpu</key>
++						<integer>4</integer>
++						<key>freq_hz</key>
++						<real>998000000.0</real>
++						<key>idle_ns</key>
++						<integer>4636744462</integer>
++						<key>idle_ratio</key>
++						<real>0.9254000000000001</real>
++						<key>dvfm_states</key>
++						<array>
++							<dict>
++								<key>freq</key>
++								<integer>504</integer>
++								<key>used_ns</key>
++								<integer>140294840</integer>
++								<key>used_ratio</key>
++								<real>0.028</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>804</integer>
++								<key>used_ns</key>
++								<integer>120252720</integer>
++								<key>used_ratio</key>
++								<real>0.024</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1176</integer>
++								<key>used_ns</key>
++								<integer>42589505</integer>
++								<key>used_ratio</key>
++								<real>0.0085</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1704</integer>
++								<key>used_ns</key>
++								<integer>18538961</integer>
++								<key>used_ratio</key>
++								<real>0.0037</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2136</integer>
++								<key>used_ns</key>
++								<integer>501053</integer>
++								<key>used_ratio</key>
++								<real>0.0001</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2316</integer>
++								<key>used_ns</key>
++								<integer>0</integer>
++								<key>used_ratio</key>
++								<real>0.0</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2376</integer>
++								<key>used_ns</key>
++								<integer>2004212</integer>
++								<key>used_ratio</key>
++								<real>0.0004</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2436</integer>
++								<key>used_ns</key>
++								<integer>0</integer>
++								<key>used_ratio</key>
++								<real>0.0</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2496</integer>
++								<key>used_ns</key>
++								<integer>46597929</integer>
++								<key>used_ratio</key>
++								<real>0.0093</real>
++							</dict>
++						</array>
++					</dict>
++					<dict>
++						<key>cpu</key>
++						<integer>5</integer>
++						<key>freq_hz</key>
++						<real>890000000.0</real>
++						<key>idle_ns</key>
++						<integer>4800087740</integer>
++						<key>idle_ratio</key>
++						<real>0.958</real>
++						<key>dvfm_states</key>
++						<array>
++							<dict>
++								<key>freq</key>
++								<integer>504</integer>
++								<key>used_ns</key>
++								<integer>48101088</integer>
++								<key>used_ratio</key>
++								<real>0.0096</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>804</integer>
++								<key>used_ns</key>
++								<integer>110231660</integer>
++								<key>used_ratio</key>
++								<real>0.022</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1176</integer>
++								<key>used_ns</key>
++								<integer>38080028</integer>
++								<key>used_ratio</key>
++								<real>0.0076</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1704</integer>
++								<key>used_ns</key>
++								<integer>10021060</integer>
++								<key>used_ratio</key>
++								<real>0.002</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2136</integer>
++								<key>used_ns</key>
++								<integer>0</integer>
++								<key>used_ratio</key>
++								<real>0.0</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2316</integer>
++								<key>used_ns</key>
++								<integer>0</integer>
++								<key>used_ratio</key>
++								<real>0.0</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2376</integer>
++								<key>used_ns</key>
++								<integer>501053</integer>
++								<key>used_ratio</key>
++								<real>0.0001</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2436</integer>
++								<key>used_ns</key>
++								<integer>0</integer>
++								<key>used_ratio</key>
++								<real>0.0</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2496</integer>
++								<key>used_ns</key>
++								<integer>5010530</integer>
++								<key>used_ratio</key>
++								<real>0.001</real>
++							</dict>
++						</array>
++					</dict>
++					<dict>
++						<key>cpu</key>
++						<integer>6</integer>
++						<key>freq_hz</key>
++						<real>872000000.0</real>
++						<key>idle_ns</key>
++						<integer>4815620383</integer>
++						<key>idle_ratio</key>
++						<real>0.9611</real>
++						<key>dvfm_states</key>
++						<array>
++							<dict>
++								<key>freq</key>
++								<integer>504</integer>
++								<key>used_ns</key>
++								<integer>75157950</integer>
++								<key>used_ratio</key>
++								<real>0.015</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>804</integer>
++								<key>used_ns</key>
++								<integer>55115830</integer>
++								<key>used_ratio</key>
++								<real>0.011</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1176</integer>
++								<key>used_ns</key>
++								<integer>50105300</integer>
++								<key>used_ratio</key>
++								<real>0.01</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1704</integer>
++								<key>used_ns</key>
++								<integer>11524219</integer>
++								<key>used_ratio</key>
++								<real>0.0023</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2136</integer>
++								<key>used_ns</key>
++								<integer>501053</integer>
++								<key>used_ratio</key>
++								<real>0.0001</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2316</integer>
++								<key>used_ns</key>
++								<integer>0</integer>
++								<key>used_ratio</key>
++								<real>0.0</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2376</integer>
++								<key>used_ns</key>
++								<integer>0</integer>
++								<key>used_ratio</key>
++								<real>0.0</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2436</integer>
++								<key>used_ns</key>
++								<integer>0</integer>
++								<key>used_ratio</key>
++								<real>0.0</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2496</integer>
++								<key>used_ns</key>
++								<integer>3006318</integer>
++								<key>used_ratio</key>
++								<real>0.0006</real>
++							</dict>
++						</array>
++					</dict>
++					<dict>
++						<key>cpu</key>
++						<integer>7</integer>
++						<key>freq_hz</key>
++						<real>1197000000.0</real>
++						<key>idle_ns</key>
++						<integer>4880757273</integer>
++						<key>idle_ratio</key>
++						<real>0.9741</real>
++						<key>dvfm_states</key>
++						<array>
++							<dict>
++								<key>freq</key>
++								<integer>504</integer>
++								<key>used_ns</key>
++								<integer>25553703</integer>
++								<key>used_ratio</key>
++								<real>0.0051</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>804</integer>
++								<key>used_ns</key>
++								<integer>26054756</integer>
++								<key>used_ratio</key>
++								<real>0.0052</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1176</integer>
++								<key>used_ns</key>
++								<integer>38581081</integer>
++								<key>used_ratio</key>
++								<real>0.0077</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>1704</integer>
++								<key>used_ns</key>
++								<integer>22547385</integer>
++								<key>used_ratio</key>
++								<real>0.0045</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2136</integer>
++								<key>used_ns</key>
++								<integer>12025272</integer>
++								<key>used_ratio</key>
++								<real>0.0024</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2316</integer>
++								<key>used_ns</key>
++								<integer>3006318</integer>
++								<key>used_ratio</key>
++								<real>0.0006</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2376</integer>
++								<key>used_ns</key>
++								<integer>0</integer>
++								<key>used_ratio</key>
++								<real>0.0</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2436</integer>
++								<key>used_ns</key>
++								<integer>0</integer>
++								<key>used_ratio</key>
++								<real>0.0</real>
++							</dict>
++							<dict>
++								<key>freq</key>
++								<integer>2496</integer>
++								<key>used_ns</key>
++								<integer>2004212</integer>
++								<key>used_ratio</key>
++								<real>0.0004</real>
++							</dict>
++						</array>
++					</dict>
++				</array>
++			</dict>
++		</array>
++		<key>ane_energy</key>
++		<integer>30</integer>
++		<key>dram_energy</key>
++		<integer>686</integer>
++		<key>total_energy</key>
++		<integer>822</integer>
++		<key>gpu_energy</key>
++		<integer>120</integer>
++		<key>package_energy</key>
++		<integer>2681</integer>
++	</dict>
++	<key>gpu</key>
++	<dict>
++		<key>freq_hz</key>
++		<real>603.0</real>
++		<key>idle_ratio</key>
++		<real>0.8601000000000001</real>
++		<key>idle_ns</key>
++		<integer>4309556853</integer>
++		<key>dvfm_states</key>
++		<array>
++			<dict>
++				<key>freq</key>
++				<integer>316</integer>
++				<key>used_ns</key>
++				<integer>21545279</integer>
++				<key>used_ratio</key>
++				<real>0.0043</real>
++			</dict>
++			<dict>
++				<key>freq</key>
++				<integer>456</integer>
++				<key>used_ns</key>
++				<integer>0</integer>
++				<key>used_ratio</key>
++				<real>0.0</real>
++			</dict>
++			<dict>
++				<key>freq</key>
++				<integer>612</integer>
++				<key>used_ns</key>
++				<integer>701474200</integer>
++				<key>used_ratio</key>
++				<real>0.14</real>
++			</dict>
++			<dict>
++				<key>freq</key>
++				<integer>740</integer>
++				<key>used_ns</key>
++				<integer>0</integer>
++				<key>used_ratio</key>
++				<real>0.0</real>
++			</dict>
++			<dict>
++				<key>freq</key>
++				<integer>900</integer>
++				<key>used_ns</key>
++				<integer>0</integer>
++				<key>used_ratio</key>
++				<real>0.0</real>
++			</dict>
++			<dict>
++				<key>freq</key>
++				<integer>1098</integer>
++				<key>used_ns</key>
++				<integer>0</integer>
++				<key>used_ratio</key>
++				<real>0.0</real>
++			</dict>
++		</array>
++		<key>gpu_energy</key>
++		<integer>120</integer>
++	</dict>
++</dict>
++</plist>

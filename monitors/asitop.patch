@@ -1,0 +1,49 @@
+# https://github.com/tlkh/asitop 74ebe2cbc23d5b1eec874aebb1b9bacfe0e670cd
+diff --git a/asitop/parsers.py b/asitop/parsers.py
+index d3530d4..9e5a4ef 100644
+--- a/asitop/parsers.py
++++ b/asitop/parsers.py
+@@ -125,9 +125,16 @@ def parse_cpu_metrics(powermetrics_parse):
+     # power
+     cpu_metric_dict["ane_W"] = cpu_metrics["ane_energy"]/1000
+     #cpu_metric_dict["dram_W"] = cpu_metrics["dram_energy"]/1000
+-    cpu_metric_dict["cpu_W"] = cpu_metrics["cpu_energy"]/1000
++    if "cpu_energy" in cpu_metrics:
++        cpu_metric_dict["cpu_W"] = cpu_metrics["cpu_energy"]/1000
++    else:
++        # macOS 11 has another name for the energy of all clusters
++        cpu_metric_dict["cpu_W"] = cpu_metrics["total_energy"]/1000
+     cpu_metric_dict["gpu_W"] = cpu_metrics["gpu_energy"]/1000
+-    cpu_metric_dict["package_W"] = cpu_metrics["combined_power"]/1000
++    if "combined_power" in cpu_metrics:
++        cpu_metric_dict["package_W"] = cpu_metrics["combined_power"]/1000
++    else:
++        cpu_metric_dict["package_W"] = cpu_metrics["package_energy"]/1000
+     return cpu_metric_dict
+ 
+ 
+diff --git a/asitop/utils.py b/asitop/utils.py
+index 1e7b9ce..1258986 100644
+--- a/asitop/utils.py
++++ b/asitop/utils.py
+@@ -49,7 +49,7 @@ def run_powermetrics_process(timecode, nice=10, interval=1000):
+     #major_ver = int(ver.split(".")[0])
+     for tmpf in glob.glob("/tmp/asitop_powermetrics*"):
+         os.remove(tmpf)
+-    output_file_flag = "-o"
++    output_file_flag = "--output-file"
+     command = " ".join([
+         "sudo nice -n",
+         str(nice),
+@@ -114,6 +114,11 @@ def get_core_counts():
+             if h in l:
+                 value = int(l.split(":")[1].strip())
+                 cores_info_dict[h] = value
++    if not cores_info_dict:
++        # macOS 11 has no hw.perflevel: count the cores of each cluster type
++        tree = os.popen('ioreg -p IODeviceTree -l -w0 | grep cluster-type').read()
++        cores_info_dict["hw.perflevel0.logicalcpu"] = tree.count('<"P">')
++        cores_info_dict["hw.perflevel1.logicalcpu"] = tree.count('<"E">')
+     return cores_info_dict
+ 
+ 

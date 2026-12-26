@@ -1,6 +1,6 @@
 ---
 name: port-to-dtk
-description: Port a modern Mac program to Apple's Developer Transition Kit (Mac mini with A12Z, ADP3,2) and macOS 11 Big Sur. Use when a program stops with "illegal instruction" (SIGILL) on a DTK, when something must be compiled for apple-a12, or when an app must run on macOS 11 again (Swift, C, C++, Rust, Go, Electron, web views).
+description: Port a modern Mac program to Apple's Developer Transition Kit (Mac mini with A12Z, ADP3,2) and macOS 11 Big Sur. Use when a program stops with "illegal instruction" (SIGILL) on a DTK, when something must be compiled for apple-a12, or when an app must run on macOS 11 again, with source code (Swift, C, C++, Rust, Go, Electron, web views) or without it (a finished .app, or an unencrypted .ipa for iOS 14).
 ---
 
 # Port a program to the Developer Transition Kit
@@ -11,8 +11,9 @@ A program for today's Macs fails on the kit for two separate reasons:
    program starts, then stops with `illegal instruction` (status 132).
 2. **The system.** The kit stops at macOS 11.2.3. Newer functions, frameworks and Swift libraries are not there.
 
-Fix both. You need the source code. Without it, only an older release of the program can help: look for
-one that supports macOS 11, and check it with step 1.
+Fix both in the source code. If you do not have it, read [references/closed-source.md](references/closed-source.md)
+instead of the steps here. A script changes a copy of the finished app, and many apps then start on macOS 11.
+It also takes apps for iPhone and iPad that support iOS 14, if the App Store has not encrypted them.
 
 The folder of this file is `SKILL` in the commands below.
 
@@ -107,6 +108,7 @@ This server gives every file in its folder to any program on your Mac. Start it 
 Then, on the kit:
 
 1. Run `./probe imports.txt`. A line with `strong` is a function that is not there. Go back to step 4.
+   A line with `moved` is harmless if you compile the program for macOS 11.
 2. Start the program from Terminal: `Some.app/Contents/MacOS/Some; echo $?`
 3. Use every feature once. A program stops only when it reaches the bad instruction.
 

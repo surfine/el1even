@@ -60,5 +60,10 @@ if [ -f $here/data/.account ]; then
     PlistBuddy -c "Add :users: string $user" -c "Add :groupmembers: string $id" $ds/groups/admin.plist &&
         [ -s "$ds/users/$user.plist" ] && [ -d "$home/Library" ] || finish "failed: cannot add the account"
 fi
+# Core Animation compresses the pictures of apps on all but a few Apple chips. The virtual graphics card cannot read
+# them, and an app that draws with Metal through SwiftUI then stops.
+global=$data/Library/Preferences/.GlobalPreferences.plist
+PlistBuddy -c "Add :CAEnableIOSurfaceCompression bool false" $global >/dev/null 2>&1
+chown 0:0 $global && chmod 644 $global
 rm -rf $here
 finish "done"

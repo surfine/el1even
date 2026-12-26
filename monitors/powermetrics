@@ -1,0 +1,32 @@
+#!/usr/bin/perl
+# Runs the powermetrics of macOS 11 and adds the names that later systems use, for programs that expect those.
+# Put it in front of /usr/bin in the PATH of such a program. macOS 11 gives the energy of the whole time, in mJ,
+# and later systems give the power, in mW.
+use strict;
+use warnings;
+my $real = $ENV{POWERMETRICS} || "/usr/bin/powermetrics";
+exec $real, @ARGV unless "@ARGV" =~ /(?:-f|--format)[ =]?plist/;      # text goes through as it is
+
+my %name = (total_energy => "cpu_power", gpu_energy => "gpu_power", ane_energy => "ane_power",
+            dram_energy => "dram_power", package_energy => "combined_power");
+my $number = qr{\s*<(?:integer|real)>([\d.eE+-]+)<};
+my $child = open(my $in, "-|", $real, @ARGV) or exit 1;
+$SIG{INT} = $SIG{TERM} = sub { kill shift, $child };
+$| = 1;
+$/ = "</plist>\n";                                      # one report after the other, as long as the program runs
+while (my $report = <$in>) {
+    if ($report =~ m{<key>elapsed_ns</key>$number} && $1 > 0) {
+        my $seconds = $1 / 1e9;
+        my $new = "";
+        for my $old (sort keys %name) {
+            next if $report =~ m{<key>$name{$old}</key>};
+            $new .= sprintf("<key>%s</key><real>%.3f</real>\n", $name{$old}, $1 / $seconds) if $report =~ m{<key>$old</key>$number};
+        }
+        $new .= "<key>cpu_energy</key><integer>" . int($1) . "</integer>\n"
+            if $report !~ m{<key>cpu_energy</key>} && $report =~ m{<key>total_energy</key>$number};
+        $report =~ s{(<key>processor</key>\s*<dict>\s*)}{$1$new};
+    }
+    print $report;
+}
+close $in;
+exit($? >> 8 || ($? & 127 ? 1 : 0));
