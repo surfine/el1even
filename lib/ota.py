@@ -111,10 +111,10 @@ def raw(data):
     return subprocess.run(["aa", "convert", "-a", "raw"], input=data, stdout=subprocess.PIPE, check=True).stdout
 
 
-def unpack_folders(part, root):
+def unpack_folders(part, root, *options):
     """Unpack the first part, which holds every folder. Some have modes that would lock us out."""
     decode = subprocess.Popen(["aa", "convert", "-a", "raw", "-i", str(part)], stdout=subprocess.PIPE)
-    extract = subprocess.Popen(["aa", "extract", "-d", str(root)], stdin=subprocess.PIPE)
+    extract = subprocess.Popen(["aa", "extract", "-d", str(root), *options], stdin=subprocess.PIPE)
     try:
         with contextlib.suppress(BrokenPipeError), extract.stdin as pipe:
             open_folders(decode.stdout, pipe)
@@ -125,8 +125,8 @@ def unpack_folders(part, root):
         raise OSError(f"cannot unpack {part}")
 
 
-def unpack_files(part, root):
-    mkdisk.run("aa", "extract", "-d", root, "-i", part)
+def unpack_files(part, root, *options):
+    mkdisk.run("aa", "extract", "-d", root, "-i", part, *options)
 
 
 def unpack(update, volume, progress):
@@ -243,14 +243,19 @@ def set_owners(image, start, wanted):
         sys.exit(f"{len(left)} files have no inode in the new image")
 
 
-def build(update, out, progress):
-    """Make `out`, an image with one APFS volume that holds the system of the update."""
+def empty_image(out, size):
+    """Make `out`, an image with one empty APFS volume for the files of a system."""
     with open(out, "xb") as f:
-        f.truncate(SIZE)
-        mkdisk.write_gpt(f, SIZE, [(mkdisk.APFS, mkdisk.MB, SIZE - 2 * mkdisk.MB)])
+        f.truncate(size)
+        mkdisk.write_gpt(f, size, [(mkdisk.APFS, mkdisk.MB, size - 2 * mkdisk.MB)])
     with mkdisk.Attached(out) as image:
         mkdisk.run("newfs_apfs", "-v", "Macintosh HD", image.partitions["Apple_APFS"])
     apfssb.edit(out, [("system numbers", "Macintosh HD")])
+
+
+def build(update, out, progress):
+    """Make `out`, an image with one APFS volume that holds the system of the update."""
+    empty_image(out, SIZE)
     with mkdisk.Attached(out) as image:
         wanted = unpack(update, image.volumes[0], progress)
     set_owners(out, mkdisk.MB, wanted)

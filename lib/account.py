@@ -25,11 +25,11 @@ def locale():
                                   "AppleMetricUnits", "AppleTemperatureUnit") if k in prefs}
 
 
-def network():
+def network(model):
     """One Ethernet service with DHCP. Setup Assistant would make it; the new disk skips that."""
     service, location = str(uuid.uuid4()).upper(), str(uuid.uuid4()).upper()
     return {
-        "__VERSION__": 20191120, "Model": "VirtualMac2,1", "CurrentSet": f"/Sets/{location}",
+        "__VERSION__": 20191120, "Model": model, "CurrentSet": f"/Sets/{location}",
         "NetworkServices": {service: {
             "UserDefinedName": "Ethernet", "DNS": {}, "SMB": {},
             "IPv4": {"ConfigMethod": "DHCP"}, "IPv6": {"ConfigMethod": "Automatic"},
@@ -43,7 +43,7 @@ def network():
                    "System": {"ComputerName": "Big Sur", "ComputerNameEncoding": 0}}}
 
 
-def write(out, short, full, password):
+def write(out, short, full, password, model="VirtualMac2,1"):
     """Write the files for the data volume into the folder `out`."""
     salt = os.urandom(32)
     shadow = {"SALTED-SHA512-PBKDF2": {
@@ -69,7 +69,7 @@ def write(out, short, full, password):
         f"Users/{short}/Library/Preferences/com.apple.SetupAssistant.plist":
             plistlib.dumps(seen, fmt=plistlib.FMT_BINARY),
         "Library/Preferences/.GlobalPreferences.plist": plistlib.dumps(locale()),
-        "Library/Preferences/SystemConfiguration/preferences.plist": plistlib.dumps(network()),
+        "Library/Preferences/SystemConfiguration/preferences.plist": plistlib.dumps(network(model)),
         # QEMU's keyboard (product 1, vendor 0x627) is an ANSI one; otherwise macOS asks.
         "Library/Preferences/com.apple.keyboardtype.plist": plistlib.dumps({"keyboardtype": {"1-1575-0": 40}}),
     }

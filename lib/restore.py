@@ -3,7 +3,6 @@ import io
 import os
 import plistlib
 import re
-import shutil
 import struct
 import subprocess
 import time
@@ -16,6 +15,7 @@ import zlib
 # second describes a virtual Mac, which Apple's restore files do before macOS 12.
 MACOS = ("https://swcdn.apple.com/content/downloads/10/18/047-32248-A_Y7S9K47C9M/"
          "rqg3zuwb6dkofsdilmz22awvxtq2sxwr15/InstallAssistant.pkg")
+BUILD = "20G1443"
 MACHINE = ("https://updates.cdn-apple.com/2022SpringFCS/fullrestores/012-06874/"
            "9CECE956-D945-45E2-93E9-4FFDC81BB49A/UniversalMac_12.4_21F79_Restore.ipsw")
 # Where the update is on the disk image inside that installer. Every installer has its own place.
@@ -153,19 +153,21 @@ class Archive:
             self.reader = io.BufferedReader(self.data, 1 << 20)
             self.zip = zipfile.ZipFile(self.reader)
         except zipfile.BadZipFile:
-            raise OSError(f"{source} is not the installer of macOS 11.7.11") from None
+            raise OSError(f"{source} is neither a restore file nor the installer of macOS 11.7.11") from None
 
     def size(self, names):
         return sum(self.zip.getinfo(n).file_size for n in names)
 
-    def fetch(self, name, out):
+    def fetch(self, name, out, progress=lambda done, total: None):
         """Write one file to `out`; a large download that stopped goes on where it was."""
         if out.exists():
             return
         info, part = self.zip.getinfo(name), out.with_name(out.name + ".part")
         if not self.remote or info.compress_type != zipfile.ZIP_STORED or info.file_size < 10 << 20:
             with self.zip.open(info) as src, open(part, "wb") as dst:      # checks the CRC itself
-                shutil.copyfileobj(src, dst, 8 << 20)
+                while block := src.read(8 << 20):
+                    dst.write(block)
+                    progress(dst.tell(), info.file_size)
         else:
             self.reader.seek(info.header_offset)
             head = self.reader.read(30)
@@ -177,16 +179,20 @@ class Archive:
                 time.sleep(min(attempt * 2, 15))
                 for there, n in self.data.spans(begin + have, info.file_size - have):
                     with open(part, "ab") as dst:
-                        done = subprocess.run(["curl", "-fsSL", "--connect-timeout", "30",
-                                               "--speed-limit", "1000", "--speed-time", "60",
-                                               "-r", f"{there}-{there + n - 1}", self.source], stdout=dst)
-                    if done.returncode:
+                        curl = subprocess.Popen(["curl", "-fsSL", "--connect-timeout", "30",
+                                                 "--speed-limit", "1000", "--speed-time", "60",
+                                                 "-r", f"{there}-{there + n - 1}", self.source], stdout=dst)
+                        while curl.poll() is None:
+                            time.sleep(0.2)
+                            progress(min(part.stat().st_size, info.file_size - 1), info.file_size)
+                    if curl.returncode:
                         break
                 have = part.stat().st_size
             if have > info.file_size:
                 part.unlink()
             if have != info.file_size:
                 raise OSError("the download stopped; run the same command again to go on")
+            progress(have, info.file_size)
             crc = 0
             with open(part, "rb") as f:
                 while block := f.read(8 << 20):

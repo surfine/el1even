@@ -18,14 +18,14 @@ AMBROSIA=share/ambrosia.bin
 export MACOSX_DEPLOYMENT_TARGET=27.0
 jobs=$(sysctl -n hw.logicalcpu)
 
-fetch() {   # name, repository, revision
-    stamp="$3 $(shasum -a 256 < "patches/$1.patch")"
+fetch() {   # name, repository, revision, patches
+    stamp="$3 $(cat "${@:4}" | shasum -a 256)"
     [ -d "work/$1/.git" ] && [ "$(cat "work/$1.stamp" 2>/dev/null)" = "$stamp" ] && return
     [ -d "work/$1/.git" ] || { rm -rf "work/$1"; git clone --quiet --no-checkout --filter=blob:none "$2" "work/$1"; }
     rm -f "work/$1.stamp"
     git -C "work/$1" checkout --quiet --force "$3"
     git -C "work/$1" clean --quiet -d --force
-    git -C "work/$1" apply --whitespace=nowarn "$root/patches/$1.patch"
+    for p in "${@:4}"; do git -C "work/$1" apply --whitespace=nowarn "$root/$p"; done
     echo "$stamp" > "work/$1.stamp"
 }
 
@@ -46,7 +46,7 @@ done
 export CCC_OVERRIDE_OPTIONS=$prefix_maps
 
 echo "==> QEMU"
-fetch qemu "$QEMU_REPO" "$QEMU_REV"
+fetch qemu "$QEMU_REPO" "$QEMU_REV" patches/qemu.patch
 brew=$(brew --prefix)/opt
 mkdir -p work/qemu-build
 (cd "$work/qemu-build"
@@ -59,23 +59,24 @@ rm -f bin/qemu-system-aarch64     # overwriting a signed program in place breaks
 cp work/qemu-build/qemu-system-aarch64 bin/
 
 echo "==> Kernel"
-fetch xnu "$XNU_REPO" "$XNU_REV"
+fetch xnu "$XNU_REPO" "$XNU_REV" patches/xnu.patch
+fetch xnu-dtk "$XNU_REPO" "$XNU_REV" patches/xnu.patch patches/xnu-dtk.patch
 rm -rf work/kernel-sdk work/shims
 cp -R support/kernel-sdk support/shims work/
 mkdir -p work/kernel-sdk/usr/local/lib/kernel
-kernel() {
-    PATH="$work/shims:$PATH" make -C "$work/xnu" -j"$jobs" SDKROOT=macosx SDKVERSION=11.6 \
+kernel() {   # name, target
+    PATH="$work/shims:$PATH" make -C "$work/$1" -j"$jobs" SDKROOT=macosx SDKVERSION=11.6 \
         KERNEL_SDK_OVERLAY="$work/kernel-sdk" ARCH_CONFIGS=ARM64 MACHINE_CONFIGS=VMAPPLE KERNEL_CONFIGS=RELEASE \
-        ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=arm64e OBJROOT="$work/xnu-build/obj" SYMROOT="$work/xnu-build/sym" \
-        DSTROOT="$work/xnu-build/dst" BUILD_WERROR=0 DO_CTFMERGE=0 CTFCONVERT=/usr/bin/true CTFMERGE=/usr/bin/true \
-        SCAN_BUILD=/usr/bin/true "$1" >> work/kernel.log 2>&1 ||
+        ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=arm64e OBJROOT="$work/$1-build/obj" SYMROOT="$work/$1-build/sym" \
+        DSTROOT="$work/$1-build/dst" BUILD_WERROR=0 DO_CTFMERGE=0 CTFCONVERT=/usr/bin/true CTFMERGE=/usr/bin/true \
+        SCAN_BUILD=/usr/bin/true "$2" >> work/kernel.log 2>&1 ||
         { grep -a 'error:' work/kernel.log | head; echo "the kernel did not build; see work/kernel.log"; exit 1; }
 }
 : > work/kernel.log
 # The kernel's logging comes from libdispatch, which in turn needs the kernel's headers.
 [ -d work/libdispatch ] || git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$DISPATCH_REV" \
     "$DISPATCH_REPO" work/libdispatch
-kernel installhdrs
+kernel xnu installhdrs
 dst=$work/xnu-build/dst headers=$work/xnu-build/dst/System/Library/Frameworks/Kernel.framework
 xcrun clang -c -arch arm64e -mmacosx-version-min=11.6 -Os -mkernel -nostdinc -std=gnu11 -fblocks -w \
     -DKERNEL=1 -DDISPATCH_USE_DTRACE=0 \
@@ -87,9 +88,11 @@ xcrun clang -c -arch arm64e -mmacosx-version-min=11.6 -Os -mkernel -nostdinc -st
     work/libdispatch/src/firehose/firehose_buffer.c -o work/firehose_buffer.o
 rm -f work/kernel-sdk/usr/local/lib/kernel/libfirehose_kernel.a
 xcrun libtool -static -o work/kernel-sdk/usr/local/lib/kernel/libfirehose_kernel.a work/firehose_buffer.o
-kernel all
+kernel xnu all
 cp work/xnu-build/obj/RELEASE_ARM64_VMAPPLE/kernel.release.vmapple share/kernel
-if strings bin/qemu-system-aarch64 share/kernel | grep -F -e "$work/" -e "$root/" -e "$realwork/" -e "$realroot/"; then
+kernel xnu-dtk all
+cp work/xnu-dtk-build/obj/RELEASE_ARM64_VMAPPLE/kernel.release.vmapple share/kernel-dtk
+if strings bin/qemu-system-aarch64 share/kernel share/kernel-dtk | grep -F -e "$work/" -e "$root/" -e "$realwork/" -e "$realroot/"; then
     echo "a path of this Mac is in a program"; exit 1
 fi
 
@@ -113,6 +116,15 @@ echo "==> Graphics driver"
 xcrun clang -arch arm64e -mmacosx-version-min=11.0 -fobjc-arc -Os -Wall -Wl,-no_warn_inits -dynamiclib \
     -framework Foundation -framework Metal -o share/readback.dylib src/readback.m \
     -install_name /System/Library/Extensions/AppleParavirtGPUMetalIOGPUFamily.bundle/Contents/Resources/readback.dylib
+# For the Developer Transition Kit. Programs for Intel processors use the graphics driver too, but not its compiler.
+plugin=/System/Library/Extensions/AppleParavirtGPUMetalIOGPUFamily.bundle/Contents/Resources
+xcrun clang -arch arm64e -arch x86_64 -mmacosx-version-min=11.0 -fobjc-arc -O1 -Wall \
+    -Wno-incompatible-function-pointer-types -Wl,-no_warn_inits -dynamiclib \
+    -framework Foundation -framework Metal -framework IOKit -o share/dtk.dylib \
+    src/readback.m src/dtk/a12z.m src/dtk/tile.m src/dtk/fetch.m src/dtk/lock.m -install_name $plugin/dtk.dylib
+compiler=libAppleParavirtCompilerPluginIOGPUFamily.dylib
+xcrun clang -arch arm64e -mmacosx-version-min=11.0 -dynamiclib -x c /dev/null -o share/$compiler \
+    -Wl,-reexport_library,src/dtk/compiler.tbd -install_name $plugin/$compiler
 echo "==> Disk helper"
 xcrun clang -Os -Wall -framework CoreFoundation -o bin/apfsvol src/apfsvol.c
 [ -f $AMBROSIA ] || { echo "put ambrosia.bin (Ambrosia 0.1.4) in share/"; exit 1; }

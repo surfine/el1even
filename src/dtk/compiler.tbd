@@ -1,0 +1,8 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64e-macos, arm64-macos ]
+install-name: '/System/Library/Extensions/AppleParavirtGPUMetal.bundle/Contents/Resources/libAppleParavirtCompilerPlugin.dylib'
+exports:
+  - targets: [ arm64e-macos, arm64-macos ]
+    symbols: [ _MTLCompilerBuildRequestWithOptions, _MTLCompilerCreate, _MTLCompilerDelete, _MTLCompilerReleaseReply ]
+...

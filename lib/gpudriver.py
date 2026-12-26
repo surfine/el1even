@@ -30,13 +30,13 @@ RESTRICTED = 0x80000        # protected by System Integrity Protection
 SHA256 = 2
 
 
-def add_library(program, path):
-    """Let the ARM part of a program for two processors load the library at `path`."""
+def add_library(program, path, cpu=ARM64):
+    """Let one part of a program for two processors load the library at `path`."""
     data = bytearray(program.read_bytes())
     magic, count = struct.unpack_from(">II", data)
     if magic != 0xCAFEBABE:
         sys.exit(f"{program.name}: unexpected kind of program")
-    start, = [offset for cpu, _, offset, _, _ in struct.iter_unpack(">5I", data[8:8 + 20 * count]) if cpu == ARM64]
+    start, = [offset for kind, _, offset, _, _ in struct.iter_unpack(">5I", data[8:8 + 20 * count]) if kind == cpu]
     commands, size = struct.unpack_from("<II", data, start + 16)
     end = start + 32 + size
     name = path.encode() + b"\0"

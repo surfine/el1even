@@ -144,12 +144,14 @@ def run(*args):
     return p.stdout
 
 
-def build(system, boot, out, size, data):
+def build(system, boot, out, size, data, protect=True):
     """Build the disk image `out` of `size` GB.
 
     system  the system image from Apple's restore file (.dmg)
     boot    folder with the files named in BOOT_FILES
     data    folder with files for the data volume (see account.py)
+    protect let macOS label the protected files of the data volume at its next start (see setup.sh);
+            macOS 11.0 beta 1 and 11.2.3 do not start then, because they look for keys of an earlier installation
     """
     apfsvol = ROOT / "bin/apfsvol"
     with Attached(system, "-readonly") as src:
@@ -184,7 +186,8 @@ def build(system, boot, out, size, data):
             (target / "System/Library/Caches/apticket.der").write_bytes(ticket)
             (m / group / "boot/active").write_text(number)
             (m / group / "var/db").mkdir(parents=True)
-            (m / group / "var/db/.com.apple.templatemigration").touch()     # see setup.sh
+            if protect:
+                (m / group / "var/db/.com.apple.templatemigration").touch()
             here = m / "VMSetup"
             here.mkdir()
             shutil.copy(ROOT / "guest/setup.sh", here)

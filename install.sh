@@ -35,7 +35,7 @@ main() {
     rm -rf "$HOME_DIR/app.old"
     ln -sfh "$HOME_DIR/app/bigsur" "$HOME/.local/bin/bigsur"
 
-    if [ -e "$HOME_DIR/vm/settings.json" ]; then
+    if [ -e "$HOME_DIR/vm/settings.json" ] && [[ " $* " != *" --dtk"[\ =]* ]]; then
         echo "==> bigsur is up to date. Your virtual Mac is unchanged; new fixes for it need: bigsur update"
         return
     fi

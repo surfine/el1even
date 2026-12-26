@@ -10,10 +10,13 @@ remade the Mac demo of WWDC20 inside a virtual machine. The Mac screens are real
 robots and the penguins are computer graphics, and the voices are synthetic. No penguin was asked
 to keep its distance.
 
-The film runs a Big Sur beta from 2020, with Rosetta and some changes that are not in this release.
-What you install here is the grown-up version: 11.7.11, the last Big Sur, without Rosetta. It uses the graphics chip of your Mac through Metal,
-and has network, sound and a Retina display. One command sets it up, and the files of macOS come
-straight from Apple.
+What you install here is the grown-up version: 11.7.11, the last Big Sur. It uses the graphics chip
+of your Mac through Metal, and has network, sound and a Retina display. One command sets it up, and
+the files of macOS come straight from Apple.
+
+The film itself runs the very first Big Sur beta, on a virtual
+[Developer Transition Kit](#the-developer-transition-kit). You can have that one too, if you bring
+the beta.
 
 ![Big Sur 11.7.11 in EL1EVEN, with the About This Mac window open](docs/big-sur.jpg)
 
@@ -84,12 +87,72 @@ before you use `--vz`.
 If you close the window, `bigsur` asks before it stops the virtual Mac. This is like holding the
 power button of a real Mac, with the same effect on the document you did not save.
 
+## The Developer Transition Kit
+
+In June 2020 Apple lent developers a Mac mini with the chip of an iPad. Then it asked for them back.
+`bigsur` can make a virtual one. It says that it is an `ADP3,2` with an A12Z, and it also has the
+A12Z's limits. That makes it useful for more than nostalgia: you can find out whether
+your software depends on something that only the M1 and later have.
+
+It takes two versions of macOS 11. Get the restore file (IPSW) yourself. This project does not have
+the files of macOS, and does not pass them on.
+
+| macOS | Where to get it | Rosetta |
+| --- | --- | --- |
+| 11.0 beta 1 (20A5299w), the one in the film | Apple gave it to members of the Universal App Quick Start Program. [AppleDB](https://appledb.dev/firmware/macOS/20A5299w.html) lists Apple's links as no longer active, so you need a copy from back then: `UniversalMac_11.0_20A5299w_Restore.ipsw`, 14,279,816,320 bytes | Yes, it is part of the file |
+| 11.2.3 (20D91) | Still on Apple's server. [`ipsw`](https://github.com/blacktop/ipsw) finds the address | No |
+
+Our copy of the beta has this SHA-256:
+
+```
+e05ca3bb7b64e529864cdb6bf4f6bb34571c88516f00aea4fce9e15e86f038d3
+```
+
+Install el1even first. Then make the virtual kit. For the beta, give the path of the file:
+
+```bash
+bigsur create --dtk ~/Downloads/UniversalMac_11.0_20A5299w_Restore.ipsw
+```
+
+For 11.2.3, an address is enough. `bigsur` downloads only the system from it (12.2 GB):
+
+```bash
+brew install blacktop/tap/ipsw
+bigsur create --dtk "$(ipsw download ipsw --macos --build 20D91 --urls)"
+```
+
+Both also need the drivers of 11.7.11, which `bigsur` gets from Apple (1.7 GB). The kit lives next to
+the usual virtual Mac and has its own app, **Developer Transition Kit**. In Terminal, add `--dtk` to
+`start`, `update` and `delete`.
+
+If you do not have el1even yet and only want the kit, add `--dtk` and the path at the end of the
+install line instead.
+
+What it does like the real one:
+
+- Programs get an illegal instruction where the A12Z would give them one.
+- Metal reports the A12Z's GPU family and limits. Tile shaders and ASTC textures work.
+- Memory comes in pages of 16 KB, also for Rosetta. Programs cannot run virtual machines.
+- With the beta, programs for Intel Macs run. AVX does not, as in 2020.
+
+What it cannot do:
+
+- Atomic operations on data that is not aligned work here, and fail on an A12Z.
+- Filtering of 32-bit floating-point textures works, although Metal says that it does not.
+- A page of memory that a program uses as code and as data at the same time can keep newer
+  instructions.
+- The speed is that of your Mac. There is no Secure Enclave of an A12Z either.
+- `--vz` does not work with it.
+
+Do not run programs there that you do not trust. The sandbox of these two old systems does not
+work with the newer kernel, so apps can reach more than they should.
+
 ## What does not work
 
 We would rather you read it here than find out at midnight.
 
-- Programs for Intel Macs do not run. Rosetta is not part of the installation. Yes, we know what
-  the film shows.
+- Programs for Intel Macs do not run in 11.7.11, because it comes without Rosetta. They do run in
+  the first beta, see [above](#the-developer-transition-kit).
 - There is no microphone, camera, Bluetooth or Wi-Fi. The network looks like a cable. On the
   bright side, nobody can see you in a video call.
 - You cannot copy and paste between the two Macs, or share folders. Use the network.
@@ -105,7 +168,7 @@ We would rather you read it here than find out at midnight.
 The message names a log file.
 
 **The window stays black for more than a minute.** That is not dark mode. Close it. Run `bigsur start --verbose`,
-wait a minute, and look at `console.log` in `~/Library/Application Support/bigsur/vm`.
+wait a minute, and look at `console.log` in `~/Library/Application Support/bigsur/vm` (or `dtk`, for the kit).
 
 **To report a problem,** open an [issue](https://github.com/surfine/el1even/issues). Say which Mac
 and which macOS you have, and whether you used `--vz`. Add `console.log`, and `qemu.log` or
@@ -135,6 +198,13 @@ chip. System Integrity Protection stays on. Four things differ from a normal Mac
   can get an old or black one.
 - QEMU runs the virtual Mac, with [changes](patches/qemu.patch) for speed, Retina and sound.
 
+The Developer Transition Kit needs more, because its two systems came before Apple's drivers for a
+virtual Mac. [`lib/dtk.py`](lib/dtk.py) gives them the ones of 11.7.11 and the hardware
+description of the kit. The kernel has [more changes](patches/xnu-dtk.patch), so that it runs
+an older system and Rosetta. QEMU looks through every page of code before the virtual Mac runs it, and
+hides the instructions that came after the A12Z. [Another library](src/dtk) does the same for
+Metal.
+
 With `--vz`, [a small program](src/vz/main.m) takes the place of QEMU. Virtualization.framework
 starts macOS guests only from version 12, so this program uses the part of it that starts Linux.
 [A second program](src/vz/image/src/main.rs) does the work of the firmware beforehand and gives
@@ -163,7 +233,9 @@ We stand on the shoulders of people who did the hard parts:
   wrote the [Ambrosia](https://github.com/steelbrain/ambrosia) firmware. `--vz` uses it too.
 - The [QEMU](https://www.qemu.org) project, and Alexander Graf and Phil Dennis-Jordan for the
   `vmapple` machine and the paravirtual graphics device.
-- Apple publishes [XNU](https://github.com/apple-oss-distributions/xnu).
+- Apple publishes [XNU](https://github.com/apple-oss-distributions/xnu). What the kernel does for Rosetta follows
+  the later version 8792.
+- [blacktop](https://github.com/blacktop) makes `ipsw`, and [AppleDB](https://appledb.dev) remembers what Apple forgot.
 
 ## License
 

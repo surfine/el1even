@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 import account      # noqa: E402
 import bootpolicy   # noqa: E402
 import devicetree   # noqa: E402
+import dtk          # noqa: E402
 import firmware     # noqa: E402
 import gpudriver    # noqa: E402
 import kernelcache  # noqa: E402
@@ -36,7 +37,9 @@ import ota          # noqa: E402
 import restore      # noqa: E402
 
 HOME = pathlib.Path.home() / "Library/Application Support/bigsur/vm"
-APP = pathlib.Path.home() / "Applications/Big Sur.app"
+DTK = HOME.with_name("dtk")
+# The apps that start the virtual Macs in these folders, and the options of "bigsur start" for them
+APPS = {HOME: ("Big Sur.app", ""), DTK: ("Developer Transition Kit.app", " --dtk")}
 BOOT_ARGS = "-nobsdmgroot -arm64e_preview_abi tlto_us=1000000"
 GB = 1000 ** 3
 
@@ -76,8 +79,9 @@ def qemu(vm, settings, boot_args, display):
     # Memory that this Mac hands over at the first touch makes the virtual Mac five times slower at
     # that moment, so take it all at the start if there is enough.
     early = "on" if sysctl("hw.memsize") >= 16 << 30 else "off"
-    return [str(ROOT / "bin/qemu-system-aarch64"), "-name", "macOS Big Sur",
-            "-accel", "hvf,kernel-irqchip=on", "-M", f"vmapple,uuid={bootpolicy.ECID:#x},tablet=usb-tablet,memory-backend=ram",
+    name, isa = ("Developer Transition Kit", ",isa=a12z") if "dtk" in settings else ("macOS Big Sur", "")
+    return [str(ROOT / "bin/qemu-system-aarch64"), "-name", name,
+            "-accel", f"hvf,kernel-irqchip=on{isa}", "-M", f"vmapple,uuid={bootpolicy.ECID:#x},tablet=usb-tablet,memory-backend=ram",
             "-object", f"memory-backend-ram,id=ram,size={settings['memory']}M,prealloc={early}",
             "-m", f"{settings['memory']}M", "-smp", str(settings["cpus"]), "-bios", str(ROOT / "share/ambrosia.bin"),
             *drive("nvram", "if=pflash"), *drive("disk.img", "if=pflash"),
@@ -105,6 +109,12 @@ def vz(vm, settings, boot_args):
             "-memory", memory, "-cpus", cpus, "-console", str(vm / "console.log")]
 
 
+def boot_args(settings):
+    if "dtk" not in settings:
+        return BOOT_ARGS
+    return f"old_system={dtk.SYSTEMS[settings['dtk']][1]} {BOOT_ARGS}"
+
+
 def ask(question, default):
     return input(f"{question} [{default}]: ").strip() or default
 
@@ -128,25 +138,43 @@ def new_account(args):
         print("The passwords are empty or different.")
 
 
-def link_kernel(system, out):
+def drivers():
+    return (ROOT / "share/kexts.txt").read_text().split()
+
+
+def link_kernel(system, out, kernel="kernel"):
     with tempfile.TemporaryDirectory() as work:
-        kernelcache.link(ROOT / "share/kernel", (ROOT / "share/kexts.txt").read_text().split(),
-                         system, pathlib.Path(work), out)
+        kernelcache.link(ROOT / "share" / kernel, drivers(), system, pathlib.Path(work), out)
+
+
+def link_from(image, out, kernel="kernel"):
+    """The same with the drivers in an image."""
+    with mkdisk.Attached(image, "-readonly") as a:
+        if len(a.volumes) != 1:
+            sys.exit(f"{image} must hold exactly one volume.")
+        with mkdisk.mounted(a.volumes[0], "rdonly") as system:
+            link_kernel(system, out, kernel)
+
+
+def app_of(vm):
+    return pathlib.Path.home() / "Applications" / APPS[vm][0] if vm in APPS else None
 
 
 def make_app(vm):
     """A small app that runs "bigsur start", so nobody needs the Terminal again."""
-    if vm != HOME:
+    app = app_of(vm)
+    if not app:
         return
-    shutil.rmtree(APP, ignore_errors=True)
-    (APP / "Contents/MacOS").mkdir(parents=True)
-    (APP / "Contents/Info.plist").write_bytes(plistlib.dumps({
-        "CFBundleExecutable": "start", "CFBundleIdentifier": "org.el1even.start", "CFBundleName": "Big Sur",
+    shutil.rmtree(app, ignore_errors=True)
+    (app / "Contents/MacOS").mkdir(parents=True)
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleExecutable": "start", "CFBundleIdentifier": "org.el1even.start" + APPS[vm][1].replace(" --", "."),
+        "CFBundleName": app.stem,
         "CFBundlePackageType": "APPL", "CFBundleShortVersionString": "1.0", "LSUIElement": True}))
-    script = APP / "Contents/MacOS/start"
+    script = app / "Contents/MacOS/start"
     script.write_text(f"""#!/bin/sh
-message=$({shlex.quote(str(ROOT / "bigsur"))} start 2>&1) ||
-    exec osascript -e 'on run argv' -e 'display alert "Big Sur did not start" message (item 1 of argv)' \\
+message=$({shlex.quote(str(ROOT / "bigsur"))} start{APPS[vm][1]} 2>&1) ||
+    exec osascript -e 'on run argv' -e 'display alert "{app.stem} did not start" message (item 1 of argv)' \\
         -e 'end run' "$message"
 """)
     script.chmod(0o755)
@@ -183,11 +211,25 @@ def get_macos(installer, folder):
         (folder / name.rsplit("/", 1)[1]).unlink()
 
 
+def get_dtk(source, installer, vm, folder):
+    """The same for an early release of macOS 11, from its restore file. The drivers of 11.7.11 go to vm/drivers.dmg."""
+    name = dtk.SYSTEMS[source.build][0]
+    if not (folder / "system.dmg").exists():
+        say(f"Getting {name} from the restore file ({source.archive.size([source.system]) / GB:.1f} GB)")
+        source.archive.fetch(source.system, folder / "system.dmg", progress)
+    for f in ("trustcache", "base-trustcache"):
+        source.archive.fetch(source.trust_cache, folder / f)
+    restore.Archive(restore.MACHINE).fetch(restore.DEVICE_TREE, folder / "devicetree.im4p")
+    if not (vm / "drivers.dmg").exists():
+        say(f"Getting the drivers of macOS 11.7.11 from {'its installer' if installer else 'Apple'} (1.7 GB)")
+        dtk.get_drivers(installer or restore.MACOS, drivers(), folder, vm / "drivers.dmg", progress)
+
+
 def create(args):
     check_mac()
     vm = args.dir
     if (vm / "settings.json").exists():
-        sys.exit(f"there is a virtual Mac in {vm} already. Start it with: bigsur start")
+        sys.exit(f"there is a virtual Mac in {vm} already. Start it with: bigsur start{' --dtk' if vm == DTK else ''}")
     cores = sysctl("hw.perflevel0.logicalcpu") or sysctl("hw.logicalcpu")
     ram = sysctl("hw.memsize") >> 20
     settings = {"cpus": args.cpus or max(2, min(cores, 8)),
@@ -196,38 +238,56 @@ def create(args):
         sys.exit("--size must be between 40 and 2000 GB.")
     if args.memory is not None and not 4 <= args.memory <= 16:
         sys.exit("--memory must be between 4 and 16 GB.")
+    source = None
+    if args.dtk:
+        source = dtk.Restore(args.dtk)
+        settings["dtk"] = source.build
+        if args.cpus is not None and not 2 <= args.cpus <= dtk.CORES:
+            sys.exit(f"--cpus must be between 2 and {dtk.CORES} with --dtk.")
     vm.mkdir(parents=True, exist_ok=True)
     download = vm / "download"
+    # An earlier try may have left the files of another version there.
+    version, build = download / "build", source.build if source else restore.BUILD
+    if download.exists() and (version.read_text() if version.exists() else restore.BUILD) != build:
+        shutil.rmtree(download)
     download.mkdir(exist_ok=True)
+    version.write_text(build)
 
     have = sum(f.stat().st_size for f in download.iterdir())
     need = (50 * GB if have < 11 * GB else 38 * GB)
     if shutil.disk_usage(vm).free < need:
         sys.exit(f"{vm} needs {need // GB} GB of free space. Choose another disk with --dir.")
     name, password = new_account(args)
-    get_macos(args.installer, download)
+    if source:
+        get_dtk(source, args.installer, vm, download)
+    else:
+        get_macos(args.installer, download)
 
     with tempfile.TemporaryDirectory(dir=vm) as tmp:
         tmp = pathlib.Path(tmp)
         boot, data = tmp / "boot", tmp / "data"
         boot.mkdir()
         say("Linking the kernel")
-        with mkdisk.Attached(download / "system.dmg", "-readonly") as image:
-            if len(image.volumes) != 1:
-                sys.exit("the system image must hold exactly one volume.")
-            with mkdisk.mounted(image.volumes[0], "rdonly") as system:
-                link_kernel(system, boot / "kernelcache")
+        tree = devicetree.adapt((download / "devicetree.im4p").read_bytes(), 220)
+        if source:
+            link_from(vm / "drivers.dmg", boot / "kernelcache", "kernel-dtk")
+            tree = dtk.identity(tree, settings["cpus"])
+        else:
+            link_from(download / "system.dmg", boot / "kernelcache")
         for f in ("trustcache", "base-trustcache"):
             shutil.copy(download / f, boot / f)
-        (boot / "devicetree").write_bytes(devicetree.adapt((download / "devicetree.im4p").read_bytes(), 220))
+        (boot / "devicetree").write_bytes(tree)
         for f in ("root-hash", "base-root-hash"):
             (boot / f).write_bytes(bootpolicy.no_root_hash())
-        account.write(data, name, args.full_name or name, password)
+        account.write(data, name, args.full_name or name, password, "ADP3,2" if source else "VirtualMac2,1")
 
         say("Building the disk")
         disk = tmp / "disk.img"
-        mkdisk.build(download / "system.dmg", boot, disk, args.size, data)
-        gpudriver.install(disk)
+        mkdisk.build(download / "system.dmg", boot, disk, args.size, data, not source)
+        if source:
+            dtk.install(disk, vm / "drivers.dmg", source.build)
+        else:
+            gpudriver.install(disk)
         firmware.write_nvram(vm / "nvram")
         os.replace(disk, vm / "disk.img")
 
@@ -235,7 +295,7 @@ def create(args):
     log = vm / "console.log"
     log.unlink(missing_ok=True)
     try:
-        subprocess.run(qemu(vm, settings, f"serial=3 -v -vmsetup {BOOT_ARGS}", "none") + ["-no-reboot"],
+        subprocess.run(qemu(vm, settings, f"serial=3 -v -vmsetup {boot_args(settings)}", "none") + ["-no-reboot"],
                        timeout=600, stdin=subprocess.DEVNULL, capture_output=True)
     except subprocess.TimeoutExpired:
         pass
@@ -261,8 +321,10 @@ def start(args):
     if busy(vm):
         sys.exit("it is running already.")
     settings = json.loads((vm / "settings.json").read_text())
-    boot_args = f"serial=3 -v {BOOT_ARGS}" if args.verbose else BOOT_ARGS
-    command = vz(vm, settings, boot_args) if args.vz else qemu(vm, settings, boot_args, "cocoa")
+    if args.vz and "dtk" in settings:
+        sys.exit("the Developer Transition Kit needs QEMU; leave --vz out.")
+    words = ("serial=3 -v " if args.verbose else "") + boot_args(settings)
+    command = vz(vm, settings, words) if args.vz else qemu(vm, settings, words, "cocoa")
     log_file = vm / ("vz.log" if args.vz else "qemu.log")
     with open(log_file, "wb") as log:
         p = subprocess.Popen(command, stdin=subprocess.DEVNULL,
@@ -271,9 +333,10 @@ def start(args):
     time.sleep(2)
     if p.poll() is not None:
         sys.exit("the virtual Mac did not start:\n" + log_file.read_text(errors="replace")[-2000:])
-    say("Started. Big Sur appears in its own window. To stop it, choose Shut Down from its Apple menu.")
-    if vm == HOME and APP.exists():
-        say(f"Next time, open {APP.name} in your Applications folder ({APP.parent}).")
+    say("Started. macOS appears in its own window. To stop it, choose Shut Down from its Apple menu.")
+    app = app_of(vm)
+    if app and app.exists():
+        say(f"Next time, open {app.name} in your Applications folder ({app.parent}).")
 
 
 def update(args):
@@ -282,10 +345,16 @@ def update(args):
         sys.exit("there is no virtual Mac yet. Make one with: bigsur create")
     if busy(vm):
         sys.exit("shut the virtual Mac down first.")
+    build = json.loads((vm / "settings.json").read_text()).get("dtk")
     say("Linking the kernel")
-    mkdisk.replace_kernel(vm / "disk.img", link_kernel)
-    say("Correcting the graphics driver")
-    gpudriver.install(vm / "disk.img")
+    if build:
+        mkdisk.replace_kernel(vm / "disk.img", lambda _, out: link_from(vm / "drivers.dmg", out, "kernel-dtk"))
+        say("Correcting the graphics driver")
+        dtk.install(vm / "disk.img", vm / "drivers.dmg", build)
+    else:
+        mkdisk.replace_kernel(vm / "disk.img", link_kernel)
+        say("Correcting the graphics driver")
+        gpudriver.install(vm / "disk.img")
     mkdisk.add_hardware_volume(vm / "disk.img")
     make_app(vm)
     say("Done.")
@@ -299,11 +368,12 @@ def delete(args):
         sys.exit("shut the virtual Mac down first.")
     if input(f"Delete the virtual Mac in {vm} and all its files for good? Type yes: ").strip() != "yes":
         sys.exit("nothing was deleted.")
-    for f in ("disk.img", "nvram", "firmware.cpio", "console.log", "qemu.log", "vz.img", "vz.log", "pid", "settings.json"):
+    for f in ("disk.img", "drivers.dmg", "nvram", "firmware.cpio", "console.log", "qemu.log", "vz.img", "vz.log",
+              "pid", "settings.json"):
         (vm / f).unlink(missing_ok=True)
     shutil.rmtree(vm / "download", ignore_errors=True)
-    if vm == HOME:
-        shutil.rmtree(APP, ignore_errors=True)
+    if app_of(vm):
+        shutil.rmtree(app_of(vm), ignore_errors=True)
     say("Deleted.")
 
 
@@ -314,8 +384,13 @@ def main():
     for f in (create, start, update, delete):
         p = sub.add_parser(f.__name__)
         p.set_defaults(run=f)
-        p.add_argument("--dir", type=lambda s: pathlib.Path(s).expanduser().resolve(), default=HOME,
-                       help=f"folder of the virtual Mac (default: {HOME})")
+        if f is create:
+            p.add_argument("--dtk", metavar="IPSW", help="make a Developer Transition Kit (A12Z) instead: the restore file "
+                           "of macOS 11.0 beta 1 (20A5299w) or 11.2.3 (20D91), on this Mac or its address at Apple")
+        else:
+            p.add_argument("--dtk", action="store_true", help="the Developer Transition Kit instead of the usual virtual Mac")
+        p.add_argument("--dir", type=lambda s: pathlib.Path(s).expanduser().resolve(),
+                       help=f"folder of the virtual Mac (default: {HOME}, or {DTK} with --dtk)")
         if f in (create, start):
             p.add_argument("--verbose", action="store_true", help="show macOS's start messages in console.log")
         if f is start:
@@ -333,6 +408,7 @@ def main():
             p.add_argument("--keep-download", action="store_true", help="keep Apple's files after the setup")
             p.add_argument("--no-start", action="store_true", help="do not start the virtual Mac")
     args = ap.parse_args()
+    args.dir = args.dir or (DTK if args.dtk else HOME)
     try:
         args.run(args)
     except KeyboardInterrupt:
