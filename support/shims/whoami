@@ -1,0 +1,3 @@
+#!/bin/sh
+# XNU writes the name of whoever builds it into the kernel, where "uname -v" shows it.
+echo root

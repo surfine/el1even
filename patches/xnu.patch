@@ -1,0 +1,1803 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 6dd42a5..0469dc7 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -979,6 +979,16 @@ bsd_init(void)
+ 		if (!imageboot_desired()) {
+ 			/* enforce sealedness */
+ 			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++			/*
++			 * 2026-12-24: a virtual disk made from Apple's installer image has neither
++			 * a seal nor a snapshot. Boot it if the boot policy allows that.
++			 */
++			if (autherr && csr_check(CSR_ALLOW_UNAUTHENTICATED_ROOT) == 0) {
++				printf("root volume is not sealed; the boot policy allows it\n");
++				autherr = 0;
++			}
++#endif
+ 			if (autherr) {
+ 				panic("rootvp not authenticated after mounting \n");
+ 			}
+diff --git a/bsd/kern/kern_csr.c b/bsd/kern/kern_csr.c
+index 29f2d08..669b694 100644
+--- a/bsd/kern/kern_csr.c
++++ b/bsd/kern/kern_csr.c
+@@ -60,6 +60,14 @@ _csr_get_dt_bool(DTEntry *entry, char const *name, bool *out)
+ 		return false;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++	/* 2026-12-24: the Ambrosia firmware writes booleans as single bytes. */
++	if (size == sizeof(uint8_t)) {
++		*out = *(const uint8_t *)value != 0;
++		return true;
++	}
++#endif
++
+ 	if (size != sizeof(uint32_t)) {
+ 		panic("unexpected size %xu for bool property '%s'", size, name);
+ 	}
+@@ -201,6 +209,17 @@ csr_bootstrap(void)
+ 		csr_config &= ~CSR_ALLOW_UNAUTHENTICATED_ROOT;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++	/*
++	 * 2026-12-24: the first start of a new disk (see load_disk_setup()) puts protected
++	 * files in place, which Apple's installer does from recoveryOS.
++	 */
++	uint32_t vmsetup;
++	if (PE_parse_boot_argn("-vmsetup", &vmsetup, sizeof(vmsetup))) {
++		csr_config |= CSR_ALLOW_UNRESTRICTED_FS;
++	}
++#endif
++
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
+ 	// Check whether we have to disable CTRR.
+ 	// lp-sip2 in the local boot policy is the bit driving this,
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 6a64fde..4e2b062 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6441,6 +6441,49 @@ static const char * init_programs[] = {
+ 	"/sbin/launchd",
+ };
+ 
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++/*
++ * 2026-12-24: with the boot-arg "-vmsetup", process 1 is a shell that finishes a disk
++ * image laid out without root rights on the host. Its script is on the Preboot volume,
++ * so that the system volume stays exactly as Apple made it.
++ */
++static int
++load_disk_setup(proc_t p, user_addr_t scratch_addr)
++{
++	static const char * const args[] = {
++		"/bin/sh", "-c",
++		"exec </dev/null >/dev/console 2>&1; /sbin/mount -P 1; "
++		"exec /bin/sh /System/Volumes/Preboot/VMSetup/setup.sh"
++	};
++	user64_addr_t argv[sizeof(args) / sizeof(args[0]) + 1] = {};
++	struct execve_args exec_args;
++	int retval[2];
++	int error;
++
++	for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); i++) {
++		size_t length = strlen(args[i]) + 1;
++
++		argv[i] = scratch_addr;
++		error = copyout(args[i], scratch_addr, length);
++		if (error) {
++			return error;
++		}
++		scratch_addr = USER_ADDR_ALIGN(scratch_addr + length, sizeof(user_addr_t));
++	}
++	error = copyout(argv, scratch_addr, sizeof(argv));
++	if (error) {
++		return error;
++	}
++
++	exec_args.fname = argv[0];
++	exec_args.argp = scratch_addr;
++	exec_args.envp = USER_ADDR_NULL;
++	set_security_token(p);
++
++	return execve(p, &exec_args, retval);
++}
++#endif /* ARM64_BOARD_CONFIG_VMAPPLE */
++
+ /*
+  * load_init_program
+  *
+@@ -6526,6 +6569,18 @@ load_init_program(proc_t p)
+ 	}
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++	uint32_t vmsetup;
++	if (PE_parse_boot_argn("-vmsetup", &vmsetup, sizeof(vmsetup))) {
++		printf("load_init_program: setting up a new disk\n");
++		error = load_disk_setup(p, (user_addr_t)scratch_addr);
++		if (!error) {
++			return;
++		}
++		printf("load_init_program: failed to start the setup: errno %d\n", error);
++	}
++#endif
++
+ 	error = ENOENT;
+ 	for (i = 0; i < sizeof(init_programs) / sizeof(init_programs[0]); i++) {
+ 		printf("load_init_program: attempting to load %s\n", init_programs[i]);
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index 320e71e..d061307 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -4027,6 +4027,22 @@ out:
+ 
+ 
+ 
++void
++csvnode_invalidate_flags(struct vnode *vp, uint32_t flags)
++{
++	struct ubc_info *uip;
++	struct cs_blob *blob;
++
++	vnode_lock_spin(vp);
++	if (UBCINFOEXISTS(vp)) {
++		uip = vp->v_ubcinfo;
++		for (blob = uip->cs_blobs; blob != NULL; blob = blob->csb_next) {
++			blob->csb_flags &= ~flags;
++		}
++	}
++	vnode_unlock(vp);
++}
++
+ void
+ csvnode_print_debug(struct vnode *vp)
+ {
+@@ -4599,6 +4615,39 @@ cs_validate_range(
+ 	return all_subranges_validated;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++/*
++ * -[_MTLDevice isFramebufferReadSupported] in the macOS 11 Metal framework
++ * returns NO for the paravirtualized GPU, whose driver reports Mac GPU family 1.
++ * CoreAnimation then samples the render target it is drawing into. The host GPU
++ * is tile based and returns stale memory for that, which shows as black boxes
++ * and doubled icons. It does support framebuffer reads, so return YES.
++ *
++ * The method is found by its offset in the page and the code around it. Another
++ * build of the framework does not match, and is left alone.
++ */
++static void
++vmapple_enable_framebuffer_read(const void *page)
++{
++	uint32_t *insn = (uint32_t *)((uintptr_t)page + 0x38b8);
++
++	if (insn[0] != 0x52800000 ||            /* mov  w0, #0 */
++	    insn[1] != 0xd65f03c0 ||            /* ret */
++	    insn[10] != 0x97ffe3e6 ||
++	    insn[11] != 0xd02b9ba8) {
++		return;
++	}
++	insn[0] = 0x52800020;                   /* mov  w0, #1 */
++	__asm__ volatile (
++                "dc	cvau, %0\n"
++                "dsb	ish\n"
++                "ic	ivau, %0\n"
++                "dsb	ish\n"
++                "isb\n"
++                : : "r" (insn) : "memory");
++}
++#endif /* ARM64_BOARD_CONFIG_VMAPPLE */
++
+ void
+ cs_validate_page(
+ 	struct vnode            *vp,
+@@ -4681,6 +4730,12 @@ cs_validate_page(
+ 		offset_in_page += FOURK_PAGE_SIZE;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++	if (*validated_p != VMP_CS_ALL_FALSE) {
++		vmapple_enable_framebuffer_read(data);
++	}
++#endif
++
+ 	return;
+ }
+ 
+diff --git a/bsd/sys/codesign.h b/bsd/sys/codesign.h
+index 00b5749..5d7d320 100644
+--- a/bsd/sys/codesign.h
++++ b/bsd/sys/codesign.h
+@@ -107,6 +107,7 @@ uint8_t * cs_get_cdhash(struct proc *);
+ struct cs_blob * csproc_get_blob(struct proc *);
+ struct cs_blob * csvnode_get_blob(struct vnode *, off_t);
+ void             csvnode_print_debug(struct vnode *);
++void             csvnode_invalidate_flags(struct vnode *, uint32_t);
+ 
+ off_t                   csblob_get_base_offset(struct cs_blob *);
+ vm_size_t               csblob_get_size(struct cs_blob *);
+diff --git a/bsd/sys/make_symbol_aliasing.sh b/bsd/sys/make_symbol_aliasing.sh
+index 24fb244..04fb70a 100755
+--- a/bsd/sys/make_symbol_aliasing.sh
++++ b/bsd/sys/make_symbol_aliasing.sh
+@@ -35,6 +35,7 @@ SDKROOT="$1"
+ OUTPUT="$2"
+ 
+ AVAILABILITY_PL="${SDKROOT}/${DRIVERKITROOT}/usr/local/libexec/availability.pl"
++[ -x "${AVAILABILITY_PL}" ] || AVAILABILITY_PL="${KERNEL_SDK_OVERLAY}/usr/local/libexec/availability.pl"
+ 
+ if [ ! -x "${AVAILABILITY_PL}" ] ; then
+     echo "Unable to locate ${AVAILABILITY_PL} (or not executable)" >&2
+diff --git a/config/MASTER.arm64.MacOSX b/config/MASTER.arm64.MacOSX
+index 85e4541..4afd568 100644
+--- a/config/MASTER.arm64.MacOSX
++++ b/config/MASTER.arm64.MacOSX
+@@ -16,7 +16,7 @@
+ #  Standard Apple OS Configurations:
+ #  -------- ----- -- ---------------
+ #
+-#  KERNEL_BASE =    [ arm64 medium msgb_large config_arrow config_requires_u32_munging config_delay_idle_sleep config_proc_udata_storage config_uexc config_darkboot ARM_EXTRAS_BASE ]
++#  KERNEL_BASE =    [ arm64 medium msgb_large config_arrow config_requires_u32_munging config_delay_idle_sleep config_proc_udata_storage config_uexc config_darkboot ARM_EXTRAS_BASE nos_arm_pmap nos_arm_asm ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE ]
+ #  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug pgtrace ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_ltable_stats config_ltable_debug config_waitq_stats config_workloop_debug config_waitq_debug pgtrace ]
+diff --git a/config/Private.arm64.exports b/config/Private.arm64.exports
+index 09e5a5d..0225e0f 100644
+--- a/config/Private.arm64.exports
++++ b/config/Private.arm64.exports
+@@ -65,38 +65,9 @@ _pgtrace_clear_probe
+ _mach_bridge_recv_timestamps
+ _mach_bridge_init_timestamp
+ _mach_bridge_set_params
+-_pmap_iommu_init
+-_pmap_iommu_iovmalloc
+-_pmap_iommu_map
+-_pmap_iommu_unmap
+-_pmap_iommu_iovmfree
+-_pmap_iommu_ioctl
+-_nvme_ppl_get_desc
+-_sart_get_desc
+-_t8020dart_get_desc
+-_t8020dart_vo_tte
+-_uat_get_desc
+ _set_invalidate_hmac_function
+ _PE_panic_debugging_enabled
+ _register_additional_panic_data_buffer
+ _apply_func_phys
+ _Switch_context
+ _gT1Sz
+-
+-__ZN26IOUnifiedAddressTranslator10gMetaClassE
+-__ZN26IOUnifiedAddressTranslator10superClassE
+-__ZN26IOUnifiedAddressTranslator17getPageTableEntryEy
+-__ZN26IOUnifiedAddressTranslator18setClientContextIDEjb
+-__ZN26IOUnifiedAddressTranslator21removeClientContextIDEv
+-__ZN26IOUnifiedAddressTranslator19isPageFaultExpectedEyj
+-__ZN26IOUnifiedAddressTranslator22registerTaskForServiceEP4taskP9IOService
+-__ZN26IOUnifiedAddressTranslator23createMappingInApertureEjP18IOMemoryDescriptorjym
+-__ZN26IOUnifiedAddressTranslator23getTotalPageTableMemoryEv
+-__ZN26IOUnifiedAddressTranslator3mapEP11IOMemoryMapj
+-__ZN26IOUnifiedAddressTranslator5doMapEP18IOMemoryDescriptoryyj
+-__ZN26IOUnifiedAddressTranslator5unmapEP11IOMemoryMap
+-__ZN26IOUnifiedAddressTranslator7doUnmapEP18IOMemoryDescriptoryy
+-__ZN26IOUnifiedAddressTranslator8taskDiedEv
+-__ZN26IOUnifiedAddressTranslator12commitUnmapsEv
+-__ZN26IOUnifiedAddressTranslator14prepareFWUnmapEyy
+-__ZTV26IOUnifiedAddressTranslator
+diff --git a/config/Private.exports b/config/Private.exports
+index 18b5fdd..c88506d 100644
+--- a/config/Private.exports
++++ b/config/Private.exports
+@@ -249,6 +249,7 @@ _csvnode_get_blob
+ _csvnode_get_teamid
+ _csvnode_get_platform_identifier
+ _csvnode_print_debug
++_csvnode_invalidate_flags
+ _ctl_enqueuembuf_list
+ _ctl_id_by_name
+ _ctl_name_by_id
+diff --git a/iokit/DriverKit/Makefile b/iokit/DriverKit/Makefile
+index fdbce36..9b34f08 100644
+--- a/iokit/DriverKit/Makefile
++++ b/iokit/DriverKit/Makefile
+@@ -42,6 +42,7 @@ $(GENERATED_HEADERS) : \
+ 	%.h : %.iig
+ 	@$(LOG_IIG) "$@"
+ 	$(_v)$(IIG) --def $< --header $@ --impl $(patsubst %.h,%.iig.cpp,$@) --framework-name DriverKit ${OTHER_IIG_FLAGS} -- ${OTHER_IIG_CFLAGS} $(_vstdout)
++	$(_v)perl -i -pe 's/, \.kernelContent = [^}]*//g; s/^\s*rpc\.kernelContent = .*;//g; s/IORPCMessage \* msg = rpc\.kernelContent;/IORPCMessage * msg = IORPCMessageFromMach((IORPCMessageMach *)(uintptr_t)rpc.message, false);/g; s/(const [A-Za-z0-9_]+ \* )messageContent = rpc\.kernelContent;/$${1}messageContent = ($${1})IORPCMessageFromMach((IORPCMessageMach *)(uintptr_t)rpc.message, false);/g; s/message = rpc\.kernelContent;/message = IORPCMessageFromMach((IORPCMessageMach *)(uintptr_t)rpc.message, false);/g; s/replyMessage = rpc\.rpc\.kernelContent;/replyMessage = IORPCMessageFromMach((IORPCMessageMach *)(uintptr_t)rpc.rpc.message, false);/g;' $(patsubst %.h,%.iig.cpp,$@)
+ 
+ $(GENERATED_IMPL) : $(GENERATED_HEADERS)
+ 
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 04b3faf..9cdd027 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -953,6 +953,40 @@ IOService::detach( IOService * provider )
+  * Register instance - publish it for matching
+  */
+ 
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++extern "C" bool vz_present(void);
++
++/*
++ * Virtualization.framework's USB keyboard and pointer carry Apple's vendor ID and product IDs
++ * that are newer than this system. Its HID driver leaves unknown Apple devices to other drivers,
++ * and there is none. With the IDs of QEMU's keyboard and tablet the same driver accepts them,
++ * and the keyboard type that the setup stores for that keyboard is valid here too.
++ */
++static void
++IOAdjustVirtualHID(IOService * service)
++{
++	uint32_t ids[2] = {};
++	const char * names[2] = { "VendorID", "ProductID" };
++
++	if (!vz_present() || !service->metaCast("IOHIDInterface")) {
++		return;
++	}
++	for (int i = 0; i < 2; i++) {
++		OSObject * object = service->copyProperty(names[i]);
++		OSNumber * number = OSDynamicCast(OSNumber, object);
++
++		if (number) {
++			ids[i] = number->unsigned32BitValue();
++		}
++		OSSafeReleaseNULL(object);
++	}
++	if (ids[0] == 0x5ac && (ids[1] == 0x8105 || ids[1] == 0x8106)) {
++		service->setProperty("VendorID", 0x627ULL, 32);
++		service->setProperty("ProductID", 1ULL, 32);
++	}
++}
++#endif
++
+ void
+ IOService::registerService( IOOptionBits options )
+ {
+@@ -974,6 +1008,10 @@ IOService::registerService( IOOptionBits options )
+ 		return;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++	IOAdjustVirtualHID(this);
++#endif
++
+ 	// Allow the Platform Expert to adjust this node.
+ 	if (gIOPlatform && (!gIOPlatform->platformAdjustService(this))) {
+ 		return;
+@@ -3654,6 +3692,37 @@ IOService::invokeNotifiers(OSArray * willSend[])
+  * called on the provider instance
+  */
+ 
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++extern "C" bool vz_present(void);
++extern "C" bool vz_bridge_claim(uint32_t pci_id, uint32_t address);
++
++/* The kernel itself drives one PCI device of Virtualization.framework's generic platform. */
++static bool
++IOClaimedByKernel(IOService * nub)
++{
++	uint32_t     cells[3] = {};
++	const char * names[3] = { "vendor-id", "device-id", "reg" };
++
++	if (!vz_present()) {
++		return false;
++	}
++	for (int i = 0; i < 3; i++) {
++		OSObject * object = nub->copyProperty(names[i]);
++		OSData   * data = OSDynamicCast(OSData, object);
++		bool       ok = data && data->getLength() >= sizeof(uint32_t);
++
++		if (ok) {
++			memcpy(&cells[i], data->getBytesNoCopy(), sizeof(uint32_t));
++		}
++		OSSafeReleaseNULL(object);
++		if (!ok) {
++			return false;
++		}
++	}
++	return vz_bridge_claim(cells[0] | cells[1] << 16, cells[2] & 0xffff00);
++}
++#endif
++
+ void
+ IOService::probeCandidates( OSOrderedSet * matches )
+ {
+@@ -3841,6 +3910,11 @@ IOService::probeCandidates( OSOrderedSet * matches )
+ 				if (!symbol) {
+ 					continue;
+ 				}
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++				if (IOClaimedByKernel(this)) {
++					continue;
++				}
++#endif
+ 
+ 				//IOLog("%s alloc (symbol %p props %p)\n", symbol->getCStringNoCopy(), IOSERVICE_OBFUSCATE(symbol), IOSERVICE_OBFUSCATE(props));
+ 
+@@ -4427,6 +4501,27 @@ IOService::startCandidate( IOService * service )
+ 		checkResources();
+ 		// stall for any driver resources
+ 		service->checkResources();
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++		/*
++		 * 2026-12-24: AppleVirtualPlatformPCIE::start() looks its interrupt controller up
++		 * once and fails if that nub is not registered yet. Matching runs on several threads,
++		 * so the order is not guaranteed, and the boot then waits for the root disk forever.
++		 */
++		if ((prop = copyProperty("device-interrupt-parent"))) {
++			OSDictionary * matching = propertyMatching(gIODTPHandleKey, prop);
++			IOService    * parent = NULL;
++
++			if (matching) {
++				parent = waitForMatchingService(matching, 10ULL * kSecondScale);
++				matching->release();
++			}
++			if (!parent) {
++				IOLog("%s: no interrupt parent for %s\n", getName(), service->getName());
++			}
++			OSSafeReleaseNULL(parent);
++			OSSafeReleaseNULL(prop);
++		}
++#endif
+ 	}
+ 	ph = false;
+ 	{
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+index cb13e69..f59124f 100644
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -50,6 +50,10 @@
+ 
+ #include "IOKitKernelInternal.h"
+ 
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++extern "C" void vz_start(void);
++#endif
++
+ const OSSymbol * gIOProgressBackbufferKey;
+ OSSet *          gIORemoveOnReadProperties;
+ 
+@@ -208,6 +212,9 @@ void
+ StartIOKitMatching(void)
+ {
+ 	assert(gRootNub != NULL);
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++	vz_start();
++#endif
+ 	bool ok = gRootNub->startIOServiceMatching();
+ 	if (__improbable(!ok)) {
+ 		panic("Failed to start IOService matching");
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index e2769e3..df4d03f 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -26,6 +26,7 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ #include <IOKit/IOBSD.h>
++#include <libkern/c++/OSKext.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOCatalogue.h>
+@@ -35,6 +36,22 @@
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IOUserClient.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++extern "C" bool vz_present(void);
++static IOService *vz_root_disk;
++
++/*
++ * The platform expert holds the check of the root disk until the disk asks for the result,
++ * which only Apple's variant of the Virtio disk does. Ask on behalf of a standard disk.
++ */
++static void
++vz_ask_secure_root(void *platform, wait_result_t)
++{
++	((IOService *)platform)->callPlatformFunction("SecureRoot", false, vz_root_disk, NULL, NULL, NULL);
++	thread_terminate(current_thread());
++}
++#endif
++
+ extern "C" {
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
+@@ -566,6 +583,31 @@ IOGetVMMPresent(void)
+ 	return hv_vmm_present;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++/*
++ * Programs ask libMobileGestalt about the machine. It wants the service that reads
++ * the factory data from flash storage, and waits five seconds for it. A virtual Mac
++ * has no such storage, so each program waited in vain; three of them, one after the
++ * other, delayed the login window. Publish the service without any data.
++ */
++static void
++IOPublishEmptyDiagnosticData(void)
++{
++	OSObject *  object = NULL;
++
++	/* Without the storage nothing has loaded the driver yet, and its class does not exist. */
++	if (OSKext::loadKextWithIdentifier("com.apple.driver.AppleDiagnosticDataAccessReadOnly", false) == kOSReturnSuccess) {
++		object = OSMetaClass::allocClassWithName("AppleDiagnosticDataAccessReadOnly");
++	}
++	IOService * service = OSDynamicCast(IOService, object);
++
++	if (service && service->init() && service->attach(IOService::getResourceService())) {
++		service->registerService();
++	}
++	OSSafeReleaseNULL(object);
++}
++#endif /* ARM64_BOARD_CONFIG_VMAPPLE */
++
+ kern_return_t
+ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+     dev_t * root, u_int32_t * oflags )
+@@ -606,6 +648,12 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	matching->release();
+ 	matching = NULL;
+ 
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++	if (mountAttempts == 0) {
++		IOPublishEmptyDiagnosticData();
++	}
++#endif
++
+ 	if (mountAttempts++) {
+ 		IOLog("mount(%d) failed\n", mountAttempts);
+ 		IOSleep( 5 * 1000 );
+@@ -844,6 +892,19 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		service->getPath( str, &len, gIOServicePlane );
+ 		IOLog( "Got boot device = %s\n", str );
+ 
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++		/* Apple's variant of the Virtio disk says so itself. Programs look for it to find the other volumes. */
++		if (vz_present()) {
++			for (IOService *disk = service; disk; disk = disk->getProvider()) {
++				if (disk->metaCast("IOBlockStorageDevice")) {
++					disk->setProperty("EmbeddedDeviceTypeRoot", kOSBooleanTrue);
++					vz_root_disk = disk;
++					break;
++				}
++			}
++		}
++#endif
++
+ 		iostr = (OSString *) service->getProperty( kIOBSDNameKey );
+ 		if (iostr) {
+ 			strlcpy( rootName, iostr->getCStringNoCopy(), rootNameSize );
+@@ -924,6 +985,14 @@ IOSecureBSDRoot(const char * rootName)
+ 	pe = (IOPlatformExpert *) IOService::waitForMatchingService(matching, 30ULL * kSecondScale);
+ 	matching->release();
+ 	assert(pe);
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++	if (vz_present() && vz_root_disk) {
++		thread_t thread;
++		if (kernel_thread_start(vz_ask_secure_root, pe, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		}
++	}
++#endif
+ 	// Returns kIOReturnNotPrivileged is the root device is not secure.
+ 	// Returns kIOReturnUnsupported if "SecureRootName" is not implemented.
+ 	result = pe->callPlatformFunction(functionName, false, (void *)rootName, (void *)NULL, (void *)NULL, (void *)NULL);
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index bf2b6f8..4b45e52 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -32,7 +32,7 @@ SUPPORTED_ARM_MACHINE_CONFIGS = NONE
+ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
+ else
+ SUPPORTED_ARM_MACHINE_CONFIGS = T8002 T8004
+-SUPPORTED_ARM64_MACHINE_CONFIGS = T7000 T7001 S8000 S8001 T8010 T8011 BCM2837 T8020 T8101 T8103
++SUPPORTED_ARM64_MACHINE_CONFIGS = T7000 T7001 S8000 S8001 T8010 T8011 BCM2837 T8020 T8101 T8103 VMAPPLE
+ 
+ endif
+ 
+@@ -71,6 +71,7 @@ MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837
+ MACHINE_FLAGS_ARM64_T8020 = -DARM64_BOARD_CONFIG_T8020 -mcpu=vortex
+ MACHINE_FLAGS_ARM64_T8101 = -DARM64_BOARD_CONFIG_T8101 -mcpu=firestorm
+ MACHINE_FLAGS_ARM64_T8103 = -DARM64_BOARD_CONFIG_T8103 -mcpu=firestorm
++MACHINE_FLAGS_ARM64_VMAPPLE = -DARM64_BOARD_CONFIG_VMAPPLE
+ 
+ 
+ #
+@@ -311,7 +312,7 @@ CFLAGS_GEN = $(DEBUG_CFLAGS) -nostdinc \
+ 	-fno-builtin \
+ 	-fno-common \
+ 	-ftrivial-auto-var-init=zero \
+-	-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang \
++	 \
+ 	-fsigned-bitfields \
+ 	-fmerge-all-constants \
+ 	-fno-c++-static-destructors \
+@@ -534,8 +535,8 @@ LDFLAGS_KERNEL_GEN = \
+ 	-Wl,-function_starts \
+ 	-Wl,-headerpad,152
+ 
+-# LDFLAGS_KERNEL_SDK	= -L$(SDKROOT)/usr/local/lib/kernel -lfirehose_kernel
+-LDFLAGS_KERNEL_SDK	= -L$(SDKROOT)/usr/local/lib/kernel
++# LDFLAGS_KERNEL_SDK	= -L$(SDKROOT)/usr/local/lib/kernel -L$(KERNEL_SDK_OVERLAY)/usr/local/lib/kernel -lfirehose_kernel
++LDFLAGS_KERNEL_SDK	= -L$(SDKROOT)/usr/local/lib/kernel -L$(KERNEL_SDK_OVERLAY)/usr/local/lib/kernel
+ 
+ LDFLAGS_KERNEL_RELEASE	=
+ LDFLAGS_KERNEL_DEVELOPMENT     =
+@@ -797,7 +798,7 @@ INCFLAGS_IMPORT	= $(patsubst %, -I$(OBJROOT)/EXPORT_HDRS/%, $(COMPONENT_IMPORT_L
+ INCFLAGS_EXTERN	= -I$(SRCROOT)/EXTERNAL_HEADERS
+ INCFLAGS_GEN	= -I$(SRCROOT)/$(COMPONENT) -I$(OBJROOT)/EXPORT_HDRS/$(COMPONENT)
+ INCFLAGS_LOCAL	= -I.
+-INCFLAGS_SDK	= -I$(SDKROOT)/usr/local/include/kernel
++INCFLAGS_SDK	= -I$(SDKROOT)/usr/local/include/kernel -I$(KERNEL_SDK_OVERLAY)/usr/local/include/kernel
+ 
+ INCFLAGS	= $(INCFLAGS_LOCAL) $(INCFLAGS_GEN) $(INCFLAGS_IMPORT) $(INCFLAGS_EXTERN) $(INCFLAGS_MAKEFILE) $(INCFLAGS_SDK)
+ 
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+index fa8df6f..83e4e94 100644
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -174,6 +174,13 @@ commpage_populate(void)
+ 
+ 
+ 	*((uint64_t*)(_COMM_PAGE_REMOTETIME_PARAMS + _COMM_PAGE_RW_OFFSET)) = BT_RESET_SENTINEL_TS;
++
++#if defined(VMAPPLE)
++	/* 3: S3_6_C15_C1_5, which handle_jit_perm_access() emulates. */
++	*((uint64_t*)(_COMM_PAGE_JIT_PERM_RW + _COMM_PAGE_RW_OFFSET)) = VMAPPLE_JIT_PERM_RW;
++	*((uint64_t*)(_COMM_PAGE_JIT_PERM_RX + _COMM_PAGE_RW_OFFSET)) = VMAPPLE_JIT_PERM_RX;
++	*((uint8_t*)(_COMM_PAGE_JIT_PERM_SUPPORT + _COMM_PAGE_RW_OFFSET)) = 3;
++#endif
+ }
+ 
+ #define COMMPAGE_TEXT_SEGMENT "__TEXT_EXEC"
+diff --git a/osfmk/arm/cpu_capabilities.h b/osfmk/arm/cpu_capabilities.h
+index dc5d2d2..69c243a 100644
+--- a/osfmk/arm/cpu_capabilities.h
++++ b/osfmk/arm/cpu_capabilities.h
+@@ -246,6 +246,9 @@ _Static_assert((_COMM_PAGE64_BASE_ADDRESS >= _COMM_PAGE64_NESTING_START) &&
+ #define _COMM_PAGE_MULTIUSER_CONFIG             (_COMM_PAGE_START_ADDRESS+0x108)        // uint32_t export "multiuser_config" to userspace
+ 
+ 
++#define _COMM_PAGE_JIT_PERM_SUPPORT             (_COMM_PAGE_START_ADDRESS+0x10C)        // uint8_t which JIT permission register user space can use
++#define _COMM_PAGE_JIT_PERM_RW                  (_COMM_PAGE_START_ADDRESS+0x110)        // uint64_t register value that makes MAP_JIT memory writable
++#define _COMM_PAGE_JIT_PERM_RX                  (_COMM_PAGE_START_ADDRESS+0x118)        // uint64_t register value that makes MAP_JIT memory executable
+ #define _COMM_PAGE_NEWTIMEOFDAY_DATA            (_COMM_PAGE_START_ADDRESS+0x120)        // used by gettimeofday(). Currently, sizeof(new_commpage_timeofday_data_t) = 40.
+ #define _COMM_PAGE_REMOTETIME_PARAMS            (_COMM_PAGE_START_ADDRESS+0x148)        // used by mach_bridge_remote_time(). Currently, sizeof(struct bt_params) = 24
+ #define _COMM_PAGE_DYLD_FLAGS                   (_COMM_PAGE_START_ADDRESS+0x160)        // uint64_t export kern.dyld_system_flags to userspace
+diff --git a/osfmk/arm/locks.h b/osfmk/arm/locks.h
+index f1f9fd5..6159e96 100644
+--- a/osfmk/arm/locks.h
++++ b/osfmk/arm/locks.h
+@@ -253,7 +253,15 @@ typedef struct {
+ 
+ #if LOCK_PRIVATE
+ 
++#if defined(VMAPPLE)
++/*
++ * The host can deschedule the vCPU that holds a lock for as long as it likes, so
++ * inflate this like ml_init_lock_timeout() inflates the others (<< 6): ~33 s.
++ */
++#define LOCK_PANIC_TIMEOUT      0x30000000
++#else
+ #define LOCK_PANIC_TIMEOUT      0xc00000        // 12.5 m ticks ~= 524ms with 24MHz OSC
++#endif
+ 
+ #define PLATFORM_LCK_ILOCK LCK_ILOCK
+ 
+diff --git a/osfmk/arm/locks_arm.c b/osfmk/arm/locks_arm.c
+index 8246489..9c2fa60 100644
+--- a/osfmk/arm/locks_arm.c
++++ b/osfmk/arm/locks_arm.c
+@@ -187,7 +187,7 @@ typedef void   *pc_t;
+ // Prevent the compiler from reordering memory operations around this
+ #define compiler_memory_fence() __asm__ volatile ("" ::: "memory")
+ 
+-#define LOCK_PANIC_TIMEOUT      0xc00000
++/* LOCK_PANIC_TIMEOUT comes from arm/locks.h */
+ #define NOINLINE                __attribute__((noinline))
+ 
+ 
+diff --git a/osfmk/arm/machine_routines_apple.c b/osfmk/arm/machine_routines_apple.c
+index 58ba08a..5d03ae7 100644
+--- a/osfmk/arm/machine_routines_apple.c
++++ b/osfmk/arm/machine_routines_apple.c
+@@ -53,6 +53,14 @@ configure_misc_apple_regs(void)
+ {
+ }
+ 
++#if defined(NO_MONITOR) || defined(VMAPPLE)
++void ml_enable_monitor(void);
++void
++ml_enable_monitor(void)
++{
++}
++#endif
++
+ #endif /* __arm64__ */
+ 
+ #if HAS_APPLE_PAC
+@@ -92,9 +100,9 @@ ml_default_rop_pid(void)
+ {
+ #if HAS_PARAVIRTUALIZED_PAC
+ 	vmapple_pac_get_default_keys();
+-	return vmapple_default_rop_pid;
++	return vmapple_default_rop_pid ? vmapple_default_rop_pid : 1;
+ #else
+-	return 0;
++	return 1;
+ #endif /* HAS_PARAVIRTUALIZED_PAC */
+ }
+ 
+@@ -106,9 +114,9 @@ ml_default_jop_pid(void)
+ {
+ #if HAS_PARAVIRTUALIZED_PAC
+ 	vmapple_pac_get_default_keys();
+-	return vmapple_default_jop_pid;
++	return vmapple_default_jop_pid ? vmapple_default_jop_pid : 1;
+ #else
+-	return 0;
++	return 1;
+ #endif /* HAS_PARAVIRTUALIZED_PAC */
+ }
+ #endif /* HAS_APPLE_PAC */
+diff --git a/osfmk/arm/pmap.c b/osfmk/arm/pmap.c
+index 9cd9436..13eeb0e 100644
+--- a/osfmk/arm/pmap.c
++++ b/osfmk/arm/pmap.c
+@@ -11912,7 +11912,7 @@ pmap_nest_internal(
+ 	subord_addr = subord;
+ #endif // __has_feature(ptrauth_calls)
+ 
+-	if (os_atomic_cmpxchg(&grand->nested_pmap, PMAP_NULL, subord_addr, relaxed)) {
++	if (os_atomic_cmpxchg((uintptr_t *)&grand->nested_pmap, (uintptr_t)PMAP_NULL, (uintptr_t)subord_addr, relaxed)) {
+ 		/*
+ 		 * If this is grand's first nesting operation, keep the reference on subord.
+ 		 * It will be released by pmap_destroy_internal() when grand is destroyed.
+@@ -15131,6 +15131,9 @@ pmap_lookup_in_static_trust_cache(const uint8_t cdhash[CS_CDHASH_LEN])
+ #endif
+ }
+ 
++static uint8_t pmap_compilation_service_cdhash[CS_CDHASH_LEN];
++decl_simple_lock_data(static, pmap_compilation_service_cdhash_lock);
++
+ MARK_AS_PMAP_TEXT static void
+ pmap_set_compilation_service_cdhash_internal(const uint8_t cdhash[CS_CDHASH_LEN])
+ {
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 728ee8c..b80724f 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1291,7 +1291,7 @@ noAuxKC:
+ 			arm_vm_page_granular_RWNX(segPRELINKTEXTB + segSizePRELINKTEXT, segTEXTB - (segPRELINKTEXTB + segSizePRELINKTEXT),
+ 			    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
+ 		}
+-	} else {
++	} else if (!kernel_mach_header_is_in_fileset(&_mh_execute_header)) {
+ 		/*
+ 		 * If we have the new segments, we should still protect the gap between kext
+ 		 * read-only pages and kernel read-only pages, in the event that this gap
+@@ -1894,33 +1894,20 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	if (kernel_mach_header_is_in_fileset(&_mh_execute_header)) {
+ 		kernel_mach_header_t *kc_mh = PE_get_kc_header(KCKindPrimary);
+ 
+-		// fileset has kext PLK_TEXT_EXEC under kernel collection TEXT_EXEC following kernel's LAST
++		// Modern kmutil filesets may place kext segments before or after the kernel
++		// inside the top-level KC segments, so map the full KC ranges and let the
++		// kernel's own segment protections refine its subranges.
+ 		segKCTEXTEXECB = (vm_offset_t) getsegdatafromheader(kc_mh,             "__TEXT_EXEC", &segSizeKCTEXTEXEC);
+-		assert(segPLKTEXTEXECB && !segSizePLKTEXTEXEC);                        // kernel PLK_TEXT_EXEC must be empty
+-
+-		assert(segLASTB);                                                      // kernel LAST can be empty, but it must have
+-		                                                                       // a valid address for computations below.
++		segPLKTEXTEXECB = segKCTEXTEXECB;
++		segSizePLKTEXTEXEC = segSizeKCTEXTEXEC;
+ 
+-		assert(segKCTEXTEXECB <= segLASTB);                                    // KC TEXT_EXEC must contain kernel LAST
+-		assert(segKCTEXTEXECB + segSizeKCTEXTEXEC >= segLASTB + segSizeLAST);
+-		segPLKTEXTEXECB = segLASTB + segSizeLAST;
+-		segSizePLKTEXTEXEC = segSizeKCTEXTEXEC - (segPLKTEXTEXECB - segKCTEXTEXECB);
+-
+-		// fileset has kext PLK_DATA_CONST under kernel collection DATA_CONST following kernel's LASTDATA_CONST
+ 		segKCDATACONSTB = (vm_offset_t) getsegdatafromheader(kc_mh,            "__DATA_CONST", &segSizeKCDATACONST);
+-		assert(segPLKDATACONSTB && !segSizePLKDATACONST);                      // kernel PLK_DATA_CONST must be empty
+-		assert(segLASTDATACONSTB && segSizeLASTDATACONST);                     // kernel LASTDATA_CONST must be non-empty
+-		assert(segKCDATACONSTB <= segLASTDATACONSTB);                          // KC DATA_CONST must contain kernel LASTDATA_CONST
+-		assert(segKCDATACONSTB + segSizeKCDATACONST >= segLASTDATACONSTB + segSizeLASTDATACONST);
+-		segPLKDATACONSTB = segLASTDATACONSTB + segSizeLASTDATACONST;
+-		segSizePLKDATACONST = segSizeKCDATACONST - (segPLKDATACONSTB - segKCDATACONSTB);
+-
+-		// fileset has kext PRELINK_DATA under kernel collection DATA following kernel's empty PRELINK_DATA
++		segPLKDATACONSTB = segKCDATACONSTB;
++		segSizePLKDATACONST = segSizeKCDATACONST;
++
+ 		segKCDATAB      = (vm_offset_t) getsegdatafromheader(kc_mh,            "__DATA", &segSizeKCDATA);
+-		assert(segPRELINKDATAB && !segSizePRELINKDATA);                        // kernel PRELINK_DATA must be empty
+-		assert(segKCDATAB <= segPRELINKDATAB);                                 // KC DATA must contain kernel PRELINK_DATA
+-		assert(segKCDATAB + segSizeKCDATA >= segPRELINKDATAB + segSizePRELINKDATA);
+-		segSizePRELINKDATA = segSizeKCDATA - (segPRELINKDATAB - segKCDATAB);
++		segPRELINKDATAB = segKCDATAB;
++		segSizePRELINKDATA = segSizeKCDATA;
+ 
+ 		// fileset has consolidated PRELINK_TEXT, PRELINK_INFO and LINKEDIT at the kernel collection level
+ 		assert(segPRELINKTEXTB && !segSizePRELINKTEXT);                        // kernel PRELINK_TEXT must be empty
+diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
+index b418585..e65c913 100644
+--- a/osfmk/arm64/kpc.c
++++ b/osfmk/arm64/kpc.c
+@@ -160,10 +160,15 @@ void kpc_pmi_handler(unsigned int ctr);
+  *
+  * SR must be one of the SREG_* defines above.
+  */
++#if defined(VMAPPLE)
++#define SREG_WRITE(SR, V) ((void)(V))
++#define SREG_READ(SR)     (0ULL)
++#else
+ #define SREG_WRITE(SR, V) __asm__ volatile("msr " SR ", %0 ; isb" : : "r"(V))
+ #define SREG_READ(SR)     ({ uint64_t VAL; \
+ 	                     __asm__ volatile("mrs %0, " SR : "=r"(VAL)); \
+ 	                     VAL; })
++#endif
+ 
+ /*
+  * Configuration registers that can be controlled by RAWPMU:
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+index b481fb6..76410c9 100644
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -399,6 +399,42 @@ el1_sp1_serror_vector_long:
+ 	b		fleh_dispatch64
+ 
+ 
++/*
++ * Tasks that are not arm64e run with the A keys and DB off (their pointers in
++ * the shared region are not signed), but the kernel always needs them on.
++ *
++ * DISABLE_USER_JOP_KEYS is the last thing done with the kernel's keys on the way
++ * out to EL0; ENABLE_KERNEL_JOP_KEYS undoes it before the first authenticated
++ * instruction on the way back in.
++ */
++.macro ENABLE_KERNEL_JOP_KEYS tmp1, tmp2
++#if defined(HAS_APPLE_PAC) && defined(VMAPPLE)
++	mrs		\tmp1, SCTLR_EL1
++	tbnz	\tmp1, #SCTLR_PACIA_ENABLED_SHIFT, Ljop_already_on_\@
++	MOV64	\tmp2, SCTLR_JOP_KEYS_ENABLED
++	orr		\tmp1, \tmp1, \tmp2
++	msr		SCTLR_EL1, \tmp1
++	isb		sy
++Ljop_already_on_\@:
++#endif /* defined(HAS_APPLE_PAC) && defined(VMAPPLE) */
++.endmacro
++
++/* cpsr is the state being returned to. No ISB: the ERET synchronizes. */
++.macro DISABLE_USER_JOP_KEYS cpsr, tmp1, tmp2
++#if defined(HAS_APPLE_PAC) && defined(VMAPPLE)
++	tst		\cpsr, #(PSR64_MODE_EL_MASK)
++	b.ne	Ljop_keep_\@							// Returning to the kernel
++	mrs		\tmp1, TPIDR_EL1
++	ldrb	w\tmp2, [\tmp1, TH_DISABLE_USER_JOP]
++	cbz		w\tmp2, Ljop_keep_\@
++	mrs		\tmp1, SCTLR_EL1
++	MOV64	x\tmp2, SCTLR_JOP_KEYS_ENABLED
++	bic		\tmp1, \tmp1, x\tmp2
++	msr		SCTLR_EL1, \tmp1
++Ljop_keep_\@:
++#endif /* defined(HAS_APPLE_PAC) && defined(VMAPPLE) */
++.endmacro
++
+ .macro EL0_64_VECTOR
+ 	stp		x0, x1, [sp, #-16]!					// Save x0 and x1 to the exception stack
+ #if __ARM_KERNEL_PROTECT__
+@@ -413,6 +449,7 @@ el1_sp1_serror_vector_long:
+ 	ldp		x0, x1, [sp], #16					// Restore x0 and x1 from the exception stack
+ 	msr		SPSel, #0							// Switch to SP0
+ 	stp		x0, x1, [sp, SS64_X0]				// Save x0, x1 to the user PCB
++	ENABLE_KERNEL_JOP_KEYS x0, x1
+ 	mrs		x1, TPIDR_EL1						// Load the thread register
+ 
+ 
+@@ -1007,6 +1044,7 @@ Lexception_return_restore_registers:
+ 	CMSR FPCR, x5, x4, 1
+ 1:
+ 
++	DISABLE_USER_JOP_KEYS x2, x3, 4
+ 
+ 	/* Restore arm_neon_saved_state64 */
+ 	ldp		q0, q1, [x0, NS64_Q0]
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index a5c193d..3995a99 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -586,7 +586,12 @@ ml_init_lock_timeout(void)
+ {
+ 	uint64_t        abstime;
+ 	uint64_t        mtxspin;
++#if defined(VMAPPLE)
++	/* Inflated by vti below; a busy or swapping host can stall a vCPU for many seconds. */
++	uint64_t        default_timeout_ns = NSEC_PER_SEC;
++#else
+ 	uint64_t        default_timeout_ns = NSEC_PER_SEC >> 2;
++#endif
+ 	uint32_t        slto;
+ 
+ 	if (PE_parse_boot_argn("slto_us", &slto, sizeof(slto))) {
+diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_asm.s
+index 89ab400..9c3e6be 100644
+--- a/osfmk/arm64/machine_routines_asm.s
++++ b/osfmk/arm64/machine_routines_asm.s
+@@ -829,6 +829,7 @@ LEXT(arm64_prepare_for_sleep)
+ #endif
+ 
+ 1:
++#if !defined(VMAPPLE)
+ 	// Set "OK to power down" (<rdar://problem/12390433>)
+ 	mrs		x9, CPU_OVRD
+ 	orr		x9, x9, #(ARM64_REG_CYC_OVRD_ok2pwrdn_force_down)
+@@ -836,6 +837,7 @@ LEXT(arm64_prepare_for_sleep)
+ 	orr		x9, x9, #(ARM64_REG_CYC_OVRD_disWfiRetn)
+ #endif
+ 	msr		CPU_OVRD, x9
++#endif
+ 
+ #if defined(APPLEMONSOON) || defined(APPLEVORTEX)
+ 	ARM64_IS_PCORE x9
+@@ -885,9 +887,11 @@ LEXT(arm64_force_wfi_clock_gate)
+ 	ARM64_STACK_PROLOG
+ 	PUSH_FRAME
+ 
++#if !defined(VMAPPLE)
+ 	mrs		x0, CPU_OVRD
+ 	orr		x0, x0, #(ARM64_REG_CYC_OVRD_ok2pwrdn_force_up)
+ 	msr		CPU_OVRD, x0
++#endif
+ 	
+ 	POP_FRAME
+ 	ARM64_STACK_EPILOG
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 31d5c8e..3aba0a1 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -129,6 +129,10 @@ static void handle_msr_trap(arm_saved_state_t *state, uint32_t esr);
+ 
+ extern kern_return_t arm_fast_fault(pmap_t, vm_map_address_t, vm_prot_t, bool, bool);
+ 
++#if defined(VMAPPLE)
++static bool handle_jit_perm_access(arm_saved_state_t *);
++extern bool vz_handle_abort(arm_saved_state_t *, uint32_t, vm_offset_t);
++#endif
+ static void handle_uncategorized(arm_saved_state_t *);
+ static void handle_kernel_breakpoint(arm_saved_state_t *, uint32_t) __dead2;
+ static void handle_breakpoint(arm_saved_state_t *, uint32_t) __dead2;
+@@ -323,7 +327,7 @@ __dead2
+ static void
+ arm64_implementation_specific_error(arm_saved_state_t *state, uint32_t esr, vm_offset_t far)
+ {
+-#if defined(APPLE_ARM64_ARCH_FAMILY)
++#if defined(APPLE_ARM64_ARCH_FAMILY) && !defined(VMAPPLE)
+ 	uint64_t fed_err_sts, mmu_err_sts, lsu_err_sts;
+ #if defined(NO_ECORE)
+ 	uint64_t l2c_err_sts, l2c_err_adr, l2c_err_inf;
+@@ -627,6 +631,12 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ 		}
+ 	}
+ 
++#if defined(VMAPPLE)
++	if (!is_user && class == ESR_EC_DABORT_EL1 && vz_handle_abort(state, esr, far)) {
++		return;
++	}
++#endif
++
+ 	/* Don't run exception handler with recover handler set in case of double fault */
+ 	if (thread->recover) {
+ 		recover = thread->recover;
+@@ -666,6 +676,11 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ 		break;
+ 
+ 	case ESR_EC_MSR_TRAP:
++#if defined(VMAPPLE)
++		if (handle_jit_perm_access(state)) {
++			break;
++		}
++#endif
+ 		handle_msr_trap(state, esr);
+ 		break;
+ 
+@@ -698,6 +713,11 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ 		if (handle_msr_write_from_xnupost(state, esr)) {
+ 			break;
+ 		}
++#endif
++#if defined(VMAPPLE)
++		if (is_user && handle_jit_perm_access(state)) {
++			break;
++		}
+ #endif
+ 		handle_uncategorized(&context->ss);
+ 		break;
+@@ -795,7 +815,32 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ 		handle_fp_trap(state, esr);
+ 		__builtin_unreachable();
+ 
++	case 0x1c: { /* ESR_EC_PAC_FAIL (ARMv8.6 FEAT_FPAC) */
++		if (!is_user) {
++			panic_with_thread_kernel_state("Kernel FPAC exception", state);
++		}
++		printf("FPAC user pc=0x%llx esr=0x%x far=0x%llx\n",
++		    (unsigned long long)get_saved_state_pc(state), esr, (unsigned long long)far);
++		exception_type_t fpac_exc = EXC_BAD_ACCESS;
++#if __has_feature(ptrauth_calls)
++		fpac_exc |= EXC_PTRAUTH_BIT;
++#endif
++		mach_exception_data_type_t fpac_codes[2] = { KERN_INVALID_ADDRESS, get_saved_state_pc(state) };
++		exception_triage(fpac_exc, fpac_codes, 2);
++		__builtin_unreachable();
++	}
++
+ 	default:
++#if defined(VMAPPLE)
++		/*
++		 * The Mac's processor may be years newer than this kernel. A program can use an instruction that
++		 * causes an exception the kernel has no name for: SME on the M4 does. That ends the program.
++		 */
++		if (is_user) {
++			handle_uncategorized(&context->ss);
++			break;
++		}
++#endif
+ 		panic("Unsupported synchronous exception. state=%p class=%u esr=%u far=%p",
+ 		    state, class, esr, (void *)far);
+ 		__builtin_unreachable();
+@@ -832,6 +877,44 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+  * Uncategorized exceptions are a catch-all for general execution errors.
+  * ARM64_TODO: For now, we assume this is for undefined instruction exceptions.
+  */
++#if defined(VMAPPLE)
++/*
++ * macOS 11 programs built for arm64e switch their MAP_JIT memory between
++ * writable and executable with a register that Apple CPUs have and virtual
++ * machines do not. JavaScriptCore aborts if the comm page says there is no such
++ * register, or if a value it writes does not read back. Keep the value in the
++ * thread. MAP_JIT memory stays both writable and executable, as it is for every
++ * program in later versions of macOS running in a virtual machine.
++ */
++static bool
++handle_jit_perm_access(arm_saved_state_t *state)
++{
++	const uint32_t msr = 0xd51ef1a0;        /* msr S3_6_C15_C1_5, x0 */
++	const uint32_t mrs = 0xd53ef1a0;        /* mrs x0, S3_6_C15_C1_5 */
++	thread_t       thread = current_thread();
++	uint32_t       instr = 0;
++	unsigned       reg;
++
++	if (!PSR64_IS_USER64(get_saved_state_cpsr(state)) ||
++	    copyin(get_saved_state_pc(state), (char *)&instr, sizeof(instr)) != 0) {
++		return false;
++	}
++
++	reg = instr & 0x1f;
++	if ((instr & ~0x1f) == msr) {
++		thread->jit_perm = (reg == 31) ? 0 : (uint32_t)get_saved_state_reg(state, reg);
++	} else if ((instr & ~0x1f) == mrs) {
++		if (reg != 31) {
++			set_saved_state_reg(state, reg, thread->jit_perm);
++		}
++	} else {
++		return false;
++	}
++	add_saved_state_pc(state, 4);
++	return true;
++}
++#endif /* defined(VMAPPLE) */
++
+ static void
+ handle_uncategorized(arm_saved_state_t *state)
+ {
+@@ -1413,7 +1496,7 @@ handle_user_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_addr
+ 			codes[0] = EXC_ARM_DA_ALIGN;
+ 		}
+ 	} else if (is_parity_error(fault_code)) {
+-#if defined(APPLE_ARM64_ARCH_FAMILY)
++#if defined(APPLE_ARM64_ARCH_FAMILY) && !defined(VMAPPLE)
+ 		if (fault_code == FSC_SYNC_PARITY) {
+ 			arm64_platform_error(state, esr, fault_addr);
+ 			return;
+@@ -1604,7 +1687,7 @@ handle_kernel_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_ad
+ 		}
+ 		panic_with_thread_kernel_state("Unaligned kernel data abort.", state);
+ 	} else if (is_parity_error(fault_code)) {
+-#if defined(APPLE_ARM64_ARCH_FAMILY)
++#if defined(APPLE_ARM64_ARCH_FAMILY) && !defined(VMAPPLE)
+ 		if (fault_code == FSC_SYNC_PARITY) {
+ 			arm64_platform_error(state, esr, fault_addr);
+ 			return;
+diff --git a/osfmk/arm64/tunables/tunables.s b/osfmk/arm64/tunables/tunables.s
+new file mode 100644
+index 0000000..95c2abb
+--- /dev/null
++++ b/osfmk/arm64/tunables/tunables.s
+@@ -0,0 +1,2 @@
++.macro APPLY_TUNABLES midr, scratch
++.endmacro
+diff --git a/osfmk/arm64/vz_bridge.c b/osfmk/arm64/vz_bridge.c
+new file mode 100644
+index 0000000..1c4f035
+--- /dev/null
++++ b/osfmk/arm64/vz_bridge.c
+@@ -0,0 +1,365 @@
++/*
++ * Run on Virtualization.framework's generic platform.
++ *
++ * Its interrupt controller, clock, buttons and PCI host are where a virtual Mac
++ * has them. The paravirtualized GPU, the AES engine and the serial port are missing: an access to
++ * them comes back as an external abort. The abort handler passes accesses to the first two to
++ * the program that started the virtual machine, through memory that both can see.
++ * That program implements a custom Virtio device (VZCustomVirtioDevice). A
++ * notification on its queue 0 wakes the program; the program raises an
++ * interrupt by returning a buffer on queue 1, 2 or 3, whose MSI-X vectors are the
++ * interrupt numbers in the device tree nodes.
++ *
++ * The key store and the NVRAM need the small disk ("aux") of a virtual Mac, which is a
++ * Virtio disk with a PCI identity of Apple. The program implements it as a custom device
++ * too, and can not choose the identity. So the device tree points to configuration space
++ * where there is none; the abort handler does the accesses and translates the identity.
++ *
++ * The program finds "vz_shared" by its magic and sets "enabled" before the kernel
++ * starts. On other machines nothing here does anything.
++ */
++#include <stdarg.h>
++#include <stdatomic.h>
++#include <arm/proc_reg.h>
++#include <arm/pmap.h>
++#include <arm/io_map_entries.h>
++#include <arm/machine_routines.h>
++#include <arm64/proc_reg.h>
++#include <arm64/machine_machdep.h>
++#include <kern/debug.h>
++#include <libkern/OSAtomic.h>
++
++extern int vsnprintf(char *, size_t, const char *, va_list) __printflike(3, 0);
++#include <arm64/vz_bridge.h>
++
++#define VZ_RING         256
++#define VZ_CONSOLE      0x8000
++#define VZ_QUEUE        64
++#define VZ_IRQS         3
++static const uint32_t vz_irq[VZ_IRQS] = { 254, 255, 253 }; /* device tree: GPU, IOSurface mapper, AES */
++
++#define ECAM            0x40000000ull
++#define ECAM_GUEST      0x31000000ull   /* in the device tree */
++#define ECAM_SIZE       0x900000ull
++#define ECAM_BUS        0x100000ull     /* one bus; there are no others */
++#define AUX_ID          0x107d1af4u     /* custom device 61 */
++#define APPLE_AUX_ID    0x1a00106bu
++#define APPLE_AUX_SUB   0x11001af4u
++#define GPU_BASE        0x30200000ull   /* 64 KiB each: GPU, IOSurface mapper, AES, AES again */
++#define GPU_END         0x30240000ull
++
++struct vz_request {
++	_Atomic uint64_t sequence;      /* ticket + 1 once the request is complete */
++	uint32_t         address;       /* from GPU_BASE */
++	uint32_t         flags;         /* size in bytes, 0x100 for a write */
++	uint64_t         value;
++	_Atomic uint64_t done;          /* ticket + 1 once the host has carried it out */
++};
++
++struct vz_shared {
++	uint64_t         magic[2];
++	uint32_t         enabled;
++	_Atomic uint32_t host_idle;
++	_Atomic uint32_t device_ready;
++	uint32_t         pad;
++	_Atomic uint64_t tickets;
++	_Atomic uint64_t console_head;
++	_Atomic uint64_t faults;
++	uint64_t         pad2[8];
++	struct vz_request ring[VZ_RING];
++	char             console[VZ_CONSOLE];
++};
++
++__attribute__((section("__DATA,__data"), aligned(16384), used))
++struct vz_shared vz_shared = { .magic = { 0x45564e45314c4556ull, 0x6567646972425a56ull } };
++
++struct virtq_desc { uint64_t addr; uint32_t len; uint16_t flags, next; };
++struct virtq {
++	struct virtq_desc desc[VZ_QUEUE];
++	struct { uint16_t flags; _Atomic uint16_t idx; uint16_t ring[VZ_QUEUE + 1]; } avail;
++	struct { _Alignas(4) uint16_t flags; _Atomic uint16_t idx; struct { uint32_t id, len; } ring[VZ_QUEUE + 1]; } used;
++	uint32_t buffer[VZ_QUEUE];
++	uint16_t seen;
++};
++static struct virtq vz_queue[1 + VZ_IRQS] __attribute__((aligned(16384)));
++static volatile uint16_t *vz_doorbell;
++static _Atomic uint32_t vz_refilling;
++
++bool
++vz_present(void)
++{
++	return *(volatile uint32_t *)&vz_shared.enabled != 0;
++}
++
++void
++vz_console_putc(int c)
++{
++	uint64_t at = atomic_fetch_add_explicit(&vz_shared.console_head, 1, memory_order_relaxed);
++
++	vz_shared.console[at % VZ_CONSOLE] = (char)c;
++}
++
++/* The kernel's own kprintf is silent in a release kernel. */
++static void vz_printf(const char *format, ...) __printflike(1, 2);
++static void
++vz_printf(const char *format, ...)
++{
++	char line[128];
++	va_list list;
++
++	va_start(list, format);
++	vsnprintf(line, sizeof(line), format, list);
++	va_end(list);
++	for (const char *c = line; *c; c++) {
++		vz_console_putc(*c);
++	}
++}
++
++/* Give buffers that the host has used for an interrupt back to it. */
++static void
++vz_refill(void)
++{
++	if (atomic_exchange_explicit(&vz_refilling, 1, memory_order_acquire)) {
++		return;
++	}
++	for (int q = 1; q <= VZ_IRQS; q++) {
++		struct virtq *v = &vz_queue[q];
++		uint16_t used = atomic_load_explicit(&v->used.idx, memory_order_acquire);
++		uint16_t avail = atomic_load_explicit(&v->avail.idx, memory_order_relaxed);
++
++		while (v->seen != used) {
++			v->avail.ring[avail % VZ_QUEUE] = (uint16_t)v->used.ring[v->seen % VZ_QUEUE].id;
++			avail++;
++			v->seen++;
++		}
++		atomic_store_explicit(&v->avail.idx, avail, memory_order_release);
++	}
++	atomic_store_explicit(&vz_refilling, 0, memory_order_release);
++}
++
++static uint64_t
++vz_request(uint32_t address, uint32_t flags, uint64_t value)
++{
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	uint64_t ticket = atomic_fetch_add_explicit(&vz_shared.tickets, 1, memory_order_relaxed);
++	struct vz_request *r = &vz_shared.ring[ticket % VZ_RING];
++
++	/* The ring is full until the host has carried out the request from one round ago. */
++	while (ticket >= VZ_RING && atomic_load_explicit(&r->done, memory_order_acquire) != ticket + 1 - VZ_RING) {
++		__builtin_arm_yield();
++	}
++	r->address = address;
++	r->flags = flags;
++	r->value = value;
++	atomic_store_explicit(&r->sequence, ticket + 1, memory_order_release);
++	atomic_thread_fence(memory_order_seq_cst);
++	if (vz_doorbell && atomic_load_explicit(&vz_shared.host_idle, memory_order_relaxed)) {
++		*vz_doorbell = 0;
++	}
++	if (!(flags & 0x100)) {
++		while (atomic_load_explicit(&r->done, memory_order_acquire) != ticket + 1) {
++			__builtin_arm_yield();
++		}
++		value = r->value;
++	}
++	if (vz_doorbell) {
++		vz_refill();
++	}
++	(void) ml_set_interrupts_enabled(istate);
++	return value;
++}
++
++static vm_offset_t vz_ecam;
++
++/* Before IOKit looks for devices. */
++void
++vz_start(void)
++{
++	if (vz_present()) {
++		vz_ecam = ml_io_map(ECAM, ECAM_BUS);
++	}
++}
++
++static uint64_t
++vz_configuration(uint32_t at, uint32_t size, bool write, uint64_t value)
++{
++	vm_offset_t va = vz_ecam + at;
++	uint32_t reg = at & 0xffc;
++
++	if (vz_ecam == 0 || at >= ECAM_BUS) {
++		return ~0ull;
++	}
++	if (write) {
++		switch (size) {
++		case 1: *(volatile uint8_t *)va = (uint8_t)value; break;
++		case 2: *(volatile uint16_t *)va = (uint16_t)value; break;
++		default: *(volatile uint32_t *)va = (uint32_t)value; break;
++		}
++		return 0;
++	}
++	switch (size) {
++	case 1: value = *(volatile uint8_t *)va; break;
++	case 2: value = *(volatile uint16_t *)va; break;
++	default: value = *(volatile uint32_t *)va; break;
++	}
++	if ((reg == 0 || reg == 0x2c) && *(volatile uint16_t *)(vz_ecam + (at & ~0xfffu) + 2) == AUX_ID >> 16) {
++		value = (reg ? APPLE_AUX_SUB : APPLE_AUX_ID) >> (8 * (at & 3));
++	}
++	return size < 4 ? value & ((1u << (8 * size)) - 1) : value;
++}
++
++/* An access of the kernel to a device that is not there. */
++bool
++vz_handle_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t far)
++{
++	pmap_paddr_t pa;
++	uint32_t size = 1u << ((esr >> 22) & 3);
++	unsigned reg = (esr >> 16) & 31;
++	bool write = esr & (1u << 6);
++	uint64_t value = 0;
++
++	if (!vz_present() || (esr & 0x3f) != 0x10 || !(esr & (1u << 24))) {
++		return false;
++	}
++	pa = mmu_kvtop(far);
++	if (pa == 0 || pa >= 0x70000000) {
++		return false;
++	}
++	atomic_fetch_add_explicit(&vz_shared.faults, 1, memory_order_relaxed);
++	if (write && reg != 31) {
++		value = get_saved_state_reg(state, reg);
++		if (size < 8) {
++			value &= (1ull << (size * 8)) - 1;
++		}
++	}
++	if (pa >= GPU_BASE && pa < GPU_END) {
++		value = vz_request((uint32_t)(pa - GPU_BASE), size | (write ? 0x100 : 0), value);
++	} else if (pa >= ECAM_GUEST && pa < ECAM_GUEST + ECAM_SIZE) {
++		value = vz_configuration((uint32_t)(pa - ECAM_GUEST), size, write, value);
++	} else {
++		static uint32_t reports;
++		if (reports < 64) {
++			reports++;
++			vz_printf("vz: no device at 0x%llx (%s)\n", (uint64_t)pa, write ? "write" : "read");
++		}
++	}
++	if (!write && reg != 31) {
++		set_saved_state_reg(state, reg, value);
++	}
++	add_saved_state_pc(state, 4);
++	return true;
++}
++
++static uint8_t
++find_capability(vm_offset_t config, uint8_t id, uint8_t type)
++{
++	uint8_t at = *(volatile uint8_t *)(config + 0x34);
++
++	for (int i = 0; at && i < 32; i++, at = *(volatile uint8_t *)(config + at + 1)) {
++		if (*(volatile uint8_t *)(config + at) == id &&
++		    (id != 9 || *(volatile uint8_t *)(config + at + 3) == type)) {
++			return at;
++		}
++	}
++	return 0;
++}
++
++#define R8(a)   (*(volatile uint8_t *)(a))
++#define R16(a)  (*(volatile uint16_t *)(a))
++#define R32(a)  (*(volatile uint32_t *)(a))
++
++static vm_offset_t
++capability_address(vm_offset_t config, uint8_t at, bool msix)
++{
++	uint8_t  bar = msix ? (R32(config + at + 4) & 7) : R8(config + at + 4);
++	uint32_t offset = msix ? (R32(config + at + 4) & ~7u) : R32(config + at + 8);
++	uint64_t base = R32(config + 0x10 + 4 * bar);
++
++	if ((base & 6) == 4) {
++		base |= (uint64_t)R32(config + 0x14 + 4 * bar) << 32;
++	}
++	return ml_io_map((vm_offset_t)(base & ~0xfull) + offset, 0x4000);
++}
++
++/*
++ * IOKit found a PCI device. If it is the host's, start it and keep other drivers away.
++ * address: bus, device and function as in configuration space (bits 16, 11 and 8).
++ */
++bool
++vz_bridge_claim(uint32_t pci_id, uint32_t address)
++{
++	static bool started;
++	vm_offset_t config, common, notify, table;
++	uint8_t cap;
++
++	if (!vz_present() || pci_id != 0x107c1af4) {
++		return false;
++	}
++	if (started) {
++		return true;
++	}
++	started = true;
++	config = ml_io_map(ECAM + ((uint64_t)address << 4), 0x1000);
++	R16(config + 4) |= 6;           /* memory and bus master */
++	common = capability_address(config, find_capability(config, 9, 1), false);
++	cap = find_capability(config, 9, 2);
++	notify = capability_address(config, cap, false);
++
++	R8(common + 0x14) = 0;
++	while (R8(common + 0x14)) {
++	}
++	R8(common + 0x14) = 3;
++	R32(common + 0x8) = 0;
++	R32(common + 0xc) = 0;
++	R32(common + 0x8) = 1;
++	R32(common + 0xc) = 1;          /* VIRTIO_F_VERSION_1 only */
++	R8(common + 0x14) = 11;
++
++	cap = find_capability(config, 0x11, 0);
++	table = capability_address(config, cap, true);
++	for (int i = 0; i < VZ_IRQS; i++) {
++		R32(table + 16 * i) = 0x1fff0040;
++		R32(table + 16 * i + 4) = 0;
++		R32(table + 16 * i + 8) = vz_irq[i];
++		R32(table + 16 * i + 12) = 0;
++	}
++	R16(config + cap + 2) = (uint16_t)((R16(config + cap + 2) & ~0x4000) | 0x8000);
++	R16(common + 0x10) = 0xffff;
++
++	for (int q = 0; q <= VZ_IRQS; q++) {
++		struct virtq *v = &vz_queue[q];
++		uint64_t pa = kvtophys((vm_offset_t)v);
++
++		R16(common + 0x16) = (uint16_t)q;
++		R16(common + 0x18) = VZ_QUEUE;
++		R16(common + 0x1a) = q ? (uint16_t)(q - 1) : 0xffff;
++		if (q) {
++			for (uint16_t i = 0; i < VZ_QUEUE; i++) {
++				v->desc[i].addr = kvtophys((vm_offset_t)&v->buffer[i]);
++				v->desc[i].len = 4;
++				v->desc[i].flags = 2;
++				v->avail.ring[i] = i;
++			}
++			v->avail.idx = VZ_QUEUE;
++		}
++		R32(common + 0x20) = (uint32_t)pa;
++		R32(common + 0x24) = (uint32_t)(pa >> 32);
++		pa = kvtophys((vm_offset_t)&v->avail);
++		R32(common + 0x28) = (uint32_t)pa;
++		R32(common + 0x2c) = (uint32_t)(pa >> 32);
++		pa = kvtophys((vm_offset_t)&v->used);
++		R32(common + 0x30) = (uint32_t)pa;
++		R32(common + 0x34) = (uint32_t)(pa >> 32);
++		if (q == 0) {
++			cap = find_capability(config, 9, 2);
++			notify += R16(common + 0x1e) * R32(config + cap + 16);
++		}
++		R16(common + 0x1c) = 1;
++	}
++	__builtin_arm_dsb(DSB_SY);
++	R8(common + 0x14) = 15;
++	vz_printf("vz: bridge ready, status %x, vectors %x %x\n", R8(common + 0x14), R32(table + 8), R32(table + 24));
++	vz_doorbell = (volatile uint16_t *)notify;
++	atomic_store_explicit(&vz_shared.device_ready, 1, memory_order_release);
++	return true;
++}
+diff --git a/osfmk/arm64/vz_bridge.h b/osfmk/arm64/vz_bridge.h
+new file mode 100644
+index 0000000..e985a6d
+--- /dev/null
++++ b/osfmk/arm64/vz_bridge.h
+@@ -0,0 +1,19 @@
++/*
++ * Devices that a virtual Mac expects and Virtualization.framework's generic
++ * platform does not have. See vz_bridge.c.
++ */
++#ifndef _ARM64_VZ_BRIDGE_H_
++#define _ARM64_VZ_BRIDGE_H_
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <sys/cdefs.h>
++
++__BEGIN_DECLS
++extern bool vz_present(void);
++extern void vz_start(void);
++extern void vz_console_putc(int c);
++extern bool vz_bridge_claim(uint32_t pci_id, uint32_t address);
++__END_DECLS
++
++#endif /* _ARM64_VZ_BRIDGE_H_ */
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index 4f861af..914e8f5 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -19,7 +19,7 @@ osfmk/arm64/WKdmCompress_4k.s	standard
+ osfmk/arm64/WKdmData.s		standard
+ osfmk/arm64/lz4_decode_arm64.s  standard
+ osfmk/arm64/lz4_encode_arm64.s  standard
+-osfmk/arm64/amcc_rorgn.c optional nos_arm_asm
++# osfmk/arm64/amcc_rorgn.c optional nos_arm_asm
+ osfmk/arm64/bcopy.s standard
+ osfmk/arm64/bzero.s standard
+ osfmk/arm/caches.c		standard
+@@ -39,6 +39,7 @@ osfmk/arm/locks_arm.c	standard
+ osfmk/arm64/locore.s	optional nos_arm_asm
+ osfmk/arm64/gxf_exceptions.s	optional nos_arm_asm
+ osfmk/arm64/lowmem_vectors.c	standard
++osfmk/arm64/vz_bridge.c		standard
+ osfmk/arm64/sleh.c			standard
+ osfmk/arm64/start.s	optional nos_arm_asm
+ osfmk/arm64/pinst.s	optional nos_arm_asm
+diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
+index ee053ae..58f1651 100644
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -1197,6 +1197,9 @@ thread_create_internal(
+ #endif /* CONFIG_IOSCHED */
+ 
+ 	new_thread->thread_region_page_shift = 0;
++#if defined(VMAPPLE)
++	new_thread->jit_perm = VMAPPLE_JIT_PERM_RX;
++#endif
+ 
+ #if DEVELOPMENT || DEBUG
+ 	task_lock(parent_task);
+diff --git a/osfmk/kern/thread.h b/osfmk/kern/thread.h
+index 68ecfeb..6a768dd 100644
+--- a/osfmk/kern/thread.h
++++ b/osfmk/kern/thread.h
+@@ -671,6 +671,9 @@ struct thread {
+ 	int                      thread_region_page_shift; /* Page shift that this thread would like to use when */
+ 	                                                   /* introspecting a task. This is currently being used */
+ 	                                                   /* by footprint which uses a thread for each task being inspected. */
++#if defined(VMAPPLE)
++	uint32_t                 jit_perm;                 /* Emulated JIT permission register, see handle_jit_perm_access() */
++#endif
+ };
+ 
+ #define ith_state           saved.receive.state
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+index 9d33499..18a7eb8 100644
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -8404,6 +8404,14 @@ zone_init(void)
+ 
+ #if __LP64__
+ 	zone_map_size = ZONE_MAP_VIRTUAL_SIZE_LP64;
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++	/*
++	 * These addresses, the map of the memory and the compressor share 48 GB. 32 GB would leave too little:
++	 * no start with more than 12 GB of memory, and with less, programs are killed instead of swapped out.
++	 * The zones use far less than 16 GB: zone_map_jetsam and ZONE_MAP_MAX limit the memory behind them.
++	 */
++	zone_map_size = 16ULL << 30;
++#endif
+ #else
+ 	zone_map_size = ptoa(zone_phys_mapped_max_pages *
+ 	    (denom + submap_ratios[Z_SUBMAP_IDX_VA_RESERVE]) / denom);
+diff --git a/osfmk/mach/arm/thread_status.h b/osfmk/mach/arm/thread_status.h
+index a52b770..5ae0d45 100644
+--- a/osfmk/mach/arm/thread_status.h
++++ b/osfmk/mach/arm/thread_status.h
+@@ -794,6 +794,9 @@ set_saved_state_reg(arm_saved_state_t *iss, unsigned reg, register_t value)
+ 			    [SS64_X17] "i"(ss64_offsetof(x[17]))
+ 			    );
+ 			return;
++		} else if (reg == 30) { /* and so is the link register */
++			set_saved_state_lr(iss, value);
++			return;
+ 		}
+ #endif
+ 		saved_state64(iss)->x[reg] = (uint64_t)value;
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index b98a8f5..523dc80 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -677,7 +677,15 @@ vm_compressor_init(void)
+ 		} else {
+ 			compressor_pool_size = 2ULL * max_mem;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++		/* This kernel has 48 GB of addresses for the map of the memory, the zones (16 GB) and this. */
++		compressor_pool_size = (max_mem <= (8ULL << 30)) ? (16ULL << 30) : (8ULL << 30);
++#endif
+ 	}
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++	/* The pool is small for the memory. What it holds is compressed: let that be the limit, not the number of pages. */
++	compressor_pool_multiplier = 2;
++#else
+ 	if (max_mem <= (8ULL * 1024ULL * 1024ULL * 1024ULL)) {
+ 		compressor_pool_multiplier = 1;
+ 	} else if (max_mem <= (32ULL * 1024ULL * 1024ULL * 1024ULL)) {
+@@ -685,6 +693,7 @@ vm_compressor_init(void)
+ 	} else {
+ 		compressor_pool_multiplier = 4;
+ 	}
++#endif
+ 
+ #elif defined(__arm__)
+ 
+@@ -786,6 +795,13 @@ try_again:
+ 	    FALSE, VM_FLAGS_ANYWHERE, vmk_flags, VM_KERN_MEMORY_COMPRESSOR,
+ 	    &compressor_map);
+ 
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++	/* The free addresses are in several pieces. Half of the size would waste most of a piece. */
++	if (retval != KERN_SUCCESS && compressor_pool_size > (4ULL << 30)) {
++		compressor_pool_size -= 2ULL << 30;
++		goto try_again;
++	}
++#endif
+ 	if (retval != KERN_SUCCESS) {
+ 		if (++attempts > 3) {
+ 			panic("vm_compressor_init: kmem_suballoc failed - 0x%llx", (uint64_t)compressor_submap_size);
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 3a705d3..56fcd12 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -723,6 +723,38 @@ SECURITY_READ_ONLY_LATE(static struct pe_serial_functions) pi3_uart_serial_funct
+ 
+ static vm_offset_t vmapple_uart0_base_vaddr = 0;
+ 
++/* Virtualization.framework's generic platform has no serial port: see osfmk/arm64/vz_bridge.c */
++extern int vz_present(void);
++extern void vz_console_putc(int c);
++
++static void
++vz_uart_init(void)
++{
++}
++
++static int
++vz_uart_transmit_ready(void)
++{
++	return 1;
++}
++
++static int
++vz_uart_receive(void)
++{
++	return 0;
++}
++
++SECURITY_READ_ONLY_LATE(static struct pe_serial_functions) vz_uart_serial_functions =
++{
++	.uart_init = vz_uart_init,
++	.uart_set_baud_rate = NULL,
++	.tr0 = vz_uart_transmit_ready,
++	.td0 = vz_console_putc,
++	.rr0 = vz_uart_receive,
++	.rd0 = vz_uart_receive
++};
++
++
+ #define PL011_LCR_WORD_LENGTH_8  0x60u
+ #define PL011_LCR_FIFO_DISABLE   0x00u
+ 
+@@ -870,7 +902,9 @@ serial_init(void)
+ #endif /* PI3_UART */
+ 
+ #ifdef VMAPPLE_UART
+-	if (SecureDTFindEntry("name", "uart0", &entryP) == kSuccess) {
++	if (vz_present()) {
++		register_serial_functions(&vz_uart_serial_functions);
++	} else if (SecureDTFindEntry("name", "uart0", &entryP) == kSuccess) {
+ 		SecureDTGetProperty(entryP, "reg", (void const **)&reg_prop, &prop_size);
+ 		vmapple_uart0_base_vaddr = ml_io_map(soc_base + *reg_prop, *(reg_prop + 1));
+ 	}
+diff --git a/pexpert/gen/device_tree.c b/pexpert/gen/device_tree.c
+index 51c9d6b..1d3ac8f 100644
+--- a/pexpert/gen/device_tree.c
++++ b/pexpert/gen/device_tree.c
+@@ -274,8 +274,8 @@ SecureDTEntryIsEqual(const DTEntry ref1, const DTEntry ref2)
+ 	return ref1 == ref2;
+ }
+ 
+-static char const *startingP;         // needed for find_entry
+-int find_entry(const char *propName, const char *propValue, DTEntry *entryH);
++/* The place reached is the caller's own: CPUs that start at the same time both look things up. */
++static int find_entry(const char *propName, const char *propValue, DTEntry *entryH, char const **atP);
+ 
+ int
+ SecureDTFindEntry(const char *propName, const char *propValue, DTEntry *entryH)
+@@ -284,14 +284,14 @@ SecureDTFindEntry(const char *propName, const char *propValue, DTEntry *entryH)
+ 		return kError;
+ 	}
+ 
+-	startingP = (char const *)DTRootNode;
+-	return find_entry(propName, propValue, entryH);
++	char const *startingP = (char const *)DTRootNode;
++	return find_entry(propName, propValue, entryH, &startingP);
+ }
+ 
+-int
+-find_entry(const char *propName, const char *propValue, DTEntry *entryH)
++static int
++find_entry(const char *propName, const char *propValue, DTEntry *entryH, char const **atP)
+ {
+-	DeviceTreeNode const *nodeP = (DeviceTreeNode const *) (void const *) startingP;
++	DeviceTreeNode const *nodeP = (DeviceTreeNode const *) (void const *) *atP;
+ 	unsigned int k;
+ 
+ 	ASSERT_HEADER_IN_DT(nodeP, sizeof(DeviceTreeNode));
+@@ -299,14 +299,14 @@ find_entry(const char *propName, const char *propValue, DTEntry *entryH)
+ 	if (nodeP->nProperties == 0) {
+ 		return kError;                        // End of the list of nodes
+ 	}
+-	startingP = (char const *) (nodeP + 1);
++	*atP = (char const *) (nodeP + 1);
+ 
+ 	// Search current entry
+ 	for (k = 0; k < nodeP->nProperties; ++k) {
+-		DeviceTreeNodeProperty const *propP = (DeviceTreeNodeProperty const *) (void const *) startingP;
++		DeviceTreeNodeProperty const *propP = (DeviceTreeNodeProperty const *) (void const *) *atP;
+ 		ASSERT_PROP_IN_DT(propP);
+ 
+-		startingP += sizeof(*propP) + ((propP->length + 3) & -4);
++		*atP += sizeof(*propP) + ((propP->length + 3) & -4);
+ 
+ 		if (strcmp(propP->name, propName) == 0) {
+ 			if (propValue == NULL || strcmp((char const *)(propP + 1), propValue) == 0) {
+@@ -319,7 +319,7 @@ find_entry(const char *propName, const char *propValue, DTEntry *entryH)
+ 
+ 	// Search child nodes
+ 	for (k = 0; k < nodeP->nChildren; ++k) {
+-		if (find_entry(propName, propValue, entryH) == kSuccess) {
++		if (find_entry(propName, propValue, entryH, atP) == kSuccess) {
+ 			return kSuccess;
+ 		}
+ 	}
+diff --git a/pexpert/pexpert/arm64/Makefile b/pexpert/pexpert/arm64/Makefile
+index 9e5d4e5..b8bf938 100644
+--- a/pexpert/pexpert/arm64/Makefile
++++ b/pexpert/pexpert/arm64/Makefile
+@@ -23,6 +23,7 @@ PRIVATE_KERNELFILES = \
+ 	H11.h \
+ 	H13.h \
+ 	BCM2837.h \
++	VMAPPLE.h \
+ 	spr_locks.h
+ 
+ 
+@@ -59,6 +60,7 @@ DATAFILES = \
+ 	H11.h \
+ 	H13.h \
+ 	BCM2837.h \
++	VMAPPLE.h \
+ 	spr_locks.h
+ 
+ 
+diff --git a/pexpert/pexpert/arm64/VMAPPLE.h b/pexpert/pexpert/arm64/VMAPPLE.h
+index ff4712d..c570811 100644
+--- a/pexpert/pexpert/arm64/VMAPPLE.h
++++ b/pexpert/pexpert/arm64/VMAPPLE.h
+@@ -37,7 +37,6 @@
+ 
+ #define CPU_HAS_APPLE_PAC         1
+ #define HAS_PARAVIRTUALIZED_PAC   1
+-#define 1
+ #define HAS_GIC_V3                1
+ 
+ #define __ARM_PAN_AVAILABLE__     1
+@@ -49,6 +48,10 @@
+ #include <pexpert/arm64/apple_arm64_common.h>
+ #undef  __ARM64_PMAP_SUBPAGE_L1__
+ 
++/* Values of the emulated JIT permission register */
++#define VMAPPLE_JIT_PERM_RX       1
++#define VMAPPLE_JIT_PERM_RW       2
++
+ #ifndef ASSEMBLER
+ #define VMAPPLE_UART
+ #define PLATFORM_PANIC_LOG_DISABLED

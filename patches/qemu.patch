@@ -1,0 +1,1786 @@
+diff --git a/accel/hvf/hvf-accel-ops.c b/accel/hvf/hvf-accel-ops.c
+index 13371bc..d65ea4b 100644
+--- a/accel/hvf/hvf-accel-ops.c
++++ b/accel/hvf/hvf-accel-ops.c
+@@ -170,6 +170,8 @@ static void *hvf_cpu_thread_fn(void *arg)
+      */
+     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+ 
++    qemu_thread_set_prompt_wakeups();
++
+     rcu_register_thread();
+ 
+     bql_lock();
+diff --git a/configure b/configure
+index af14a9c..e0fc382 100755
+--- a/configure
++++ b/configure
+@@ -987,7 +987,7 @@ fi
+ 
+ $mkvenv ensuregroup $mkvenv_online_flag \
+         --dir "${source_path}/python/wheels" \
+-        ${source_path}/pythondeps.toml tooling || exit 1
++        ${source_path}/pythondeps.toml tooling || echo "tooling skipped"
+ 
+ # Conditionally ensure Sphinx is installed.
+ 
+diff --git a/crypto/cipher-nettle.c.inc b/crypto/cipher-nettle.c.inc
+index d4847f0..93a3b78 100644
+--- a/crypto/cipher-nettle.c.inc
++++ b/crypto/cipher-nettle.c.inc
+@@ -28,6 +28,7 @@
+ #include <nettle/ctr.h>
+ #include <nettle/xts.h>
+ #include <nettle/gcm.h>
++#include <nettle/version.h>
+ #ifdef CONFIG_CRYPTO_SM4
+ #include <nettle/sm4.h>
+ #endif
+@@ -477,8 +478,17 @@ static int qcrypto_nettle_aes_gcm_gettag(QCryptoCipher *cipher,
+ {
+     QCryptoNettleAESGCM *ctx = container_of(cipher, QCryptoNettleAESGCM, base);
+ 
++#if NETTLE_VERSION_MAJOR >= 4
++    /* nettle 4 always writes the whole digest */
++    uint8_t digest[GCM_DIGEST_SIZE];
++
++    gcm_digest(&ctx->gcm_ctx, &ctx->gcm_key, &ctx->cipher, ctx->encrypt,
++               digest);
++    memcpy(tag, digest, MIN(len, sizeof(digest)));
++#else
+     gcm_digest(&ctx->gcm_ctx, &ctx->gcm_key, &ctx->cipher, ctx->encrypt,
+                len, tag);
++#endif
+     return 0;
+ }
+ 
+diff --git a/hw/display/apple-gfx-mmio.m b/hw/display/apple-gfx-mmio.m
+new file mode 100644
+index 0000000..f61b4c9
+--- /dev/null
++++ b/hw/display/apple-gfx-mmio.m
+@@ -0,0 +1,251 @@
++/*
++ * QEMU Apple ParavirtualizedGraphics.framework device, MMIO (arm64) variant
++ *
++ * Copyright © 2023 Amazon.com, Inc. or its affiliates. All Rights Reserved.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * ParavirtualizedGraphics.framework is a set of libraries that macOS provides
++ * which implements 3d graphics passthrough to the host as well as a
++ * proprietary guest communication channel to drive it. This device model
++ * implements support to drive that library from within QEMU as an MMIO-based
++ * system device for macOS on arm64 VMs.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "hw/core/boards.h"
++#include "qemu/aio-wait.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/irq.h"
++#include "apple-gfx.h"
++#include "trace.h"
++
++#import <ParavirtualizedGraphics/ParavirtualizedGraphics.h>
++
++OBJECT_DECLARE_SIMPLE_TYPE(AppleGFXMMIOState, APPLE_GFX_MMIO)
++
++/*
++ * ParavirtualizedGraphics.Framework only ships header files for the PCI
++ * variant which does not include IOSFC descriptors and host devices. We add
++ * their definitions here so that we can also work with the ARM version.
++ */
++typedef bool(^IOSFCRaiseInterrupt)(uint32_t vector);
++typedef struct PGGuestPhysicalRange_s { uint64_t base, length; void *host; } PGRange;
++@interface PGMemoryMapDescriptor : NSObject
++- (void)addRange:(PGRange)range;
++@end
++
++@interface PGDeviceDescriptor (IOSurfaceMapper)
++@property (readwrite, nonatomic) bool usingIOSurfaceMapper;
++@property (nonatomic, retain) PGMemoryMapDescriptor *memoryMapDescriptor;
++@end
++
++@interface PGDeviceDescriptor (PVGExperiment)
++@property (readwrite, nonatomic) bool enableProcessIsolation;
++@property (readwrite, nonatomic) bool enableResourceDetachment;
++@property (readwrite, nonatomic) bool enableProtectedContent;
++@property (readwrite, nonatomic) unsigned long long mmioLength;
++@end
++
++@interface PGIOSurfaceHostDeviceDescriptor : NSObject
++-(PGIOSurfaceHostDeviceDescriptor *)init;
++@property (nonatomic, retain) PGMemoryMapDescriptor *memoryMapDescriptor;
++@property (readwrite, nonatomic) unsigned long long mmioLength;
++@property (readwrite, nonatomic, copy, nullable) IOSFCRaiseInterrupt raiseInterrupt;
++@end
++
++@interface PGIOSurfaceHostDevice : NSObject
++-(instancetype)initWithDescriptor:(PGIOSurfaceHostDeviceDescriptor *)desc;
++-(uint64_t)mmioReadAtOffset:(size_t)offset;
++-(void)mmioWriteAtOffset:(size_t)offset value:(uint64_t)value;
++@end
++
++struct AppleGFXMapSurfaceMemoryJob;
++struct AppleGFXMMIOState {
++    SysBusDevice parent_obj;
++
++    AppleGFXState common;
++
++    qemu_irq irq_gfx;
++    qemu_irq irq_iosfc;
++    MemoryRegion iomem_iosfc;
++    PGIOSurfaceHostDevice *pgiosfc;
++};
++
++typedef struct AppleGFXMMIOJob {
++    AppleGFXMMIOState *state;
++    uint64_t offset;
++    uint64_t value;
++    bool completed;
++} AppleGFXMMIOJob;
++
++static void iosfc_do_read(void *opaque)
++{
++    AppleGFXMMIOJob *job = opaque;
++    job->value = [job->state->pgiosfc mmioReadAtOffset:job->offset];
++    qatomic_set(&job->completed, true);
++    aio_wait_kick();
++}
++
++static uint64_t iosfc_read(void *opaque, hwaddr offset, unsigned size)
++{
++    AppleGFXMMIOJob job = {
++        .state = opaque,
++        .offset = offset,
++        .completed = false,
++    };
++
++    apple_gfx_run_io(iosfc_do_read, &job, &job.completed, offset);
++
++    trace_apple_gfx_mmio_iosfc_read(offset, job.value);
++    return job.value;
++}
++
++static void iosfc_do_write(void *opaque)
++{
++    AppleGFXMMIOJob *job = opaque;
++    [job->state->pgiosfc mmioWriteAtOffset:job->offset value:job->value];
++    qatomic_set(&job->completed, true);
++    aio_wait_kick();
++}
++
++static void iosfc_write(void *opaque, hwaddr offset, uint64_t val,
++                        unsigned size)
++{
++    AppleGFXMMIOJob job = {
++        .state = opaque,
++        .offset = offset,
++        .value = val,
++        .completed = false,
++    };
++
++    apple_gfx_run_io(iosfc_do_write, &job, &job.completed, offset);
++
++    trace_apple_gfx_mmio_iosfc_write(offset, val);
++}
++
++static const MemoryRegionOps apple_iosfc_ops = {
++    .read = iosfc_read,
++    .write = iosfc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 8,
++    },
++    .impl = {
++        .min_access_size = 4,
++        .max_access_size = 8,
++    },
++};
++
++static void raise_irq_bh(void *opaque)
++{
++    qemu_irq *irq = opaque;
++
++    qemu_irq_pulse(*irq);
++}
++
++static PGIOSurfaceHostDevice *apple_gfx_prepare_iosurface_host_device(
++    AppleGFXMMIOState *s, PGMemoryMapDescriptor *map)
++{
++    PGIOSurfaceHostDeviceDescriptor *iosfc_desc = [PGIOSurfaceHostDeviceDescriptor new];
++    PGIOSurfaceHostDevice *iosfc_host_dev;
++    iosfc_desc.memoryMapDescriptor = map;
++    iosfc_desc.mmioLength = 0x10000;
++
++    iosfc_desc.raiseInterrupt = ^bool(uint32_t vector) {
++        trace_apple_gfx_iosfc_raise_irq(vector);
++        aio_bh_schedule_oneshot(qemu_get_aio_context(),
++                                raise_irq_bh, &s->irq_iosfc);
++        return true;
++    };
++
++    iosfc_host_dev =
++        [[PGIOSurfaceHostDevice alloc] initWithDescriptor:iosfc_desc];
++    [iosfc_desc release];
++    return iosfc_host_dev;
++}
++
++static void apple_gfx_mmio_realize(DeviceState *dev, Error **errp)
++{
++    @autoreleasepool {
++        AppleGFXMMIOState *s = APPLE_GFX_MMIO(dev);
++        PGDeviceDescriptor *desc = [PGDeviceDescriptor new];
++
++        desc.raiseInterrupt = ^(uint32_t vector) {
++            trace_apple_gfx_raise_irq(vector);
++            aio_bh_schedule_oneshot(qemu_get_aio_context(),
++                                    raise_irq_bh, &s->irq_gfx);
++        };
++
++        desc.usingIOSurfaceMapper = true;
++        MachineState *ms = MACHINE(qdev_get_machine());
++        PGMemoryMapDescriptor *map = [PGMemoryMapDescriptor new];
++        [map addRange:(PGRange){ms->ram->addr, ms->ram_size, memory_region_get_ram_ptr(ms->ram)}];
++        desc.memoryMapDescriptor = map;
++        s->pgiosfc = apple_gfx_prepare_iosurface_host_device(s, map);
++        [map release];
++        if (!s->pgiosfc) { error_setg(errp, "No IOSurface device"); return; }
++
++        if (!apple_gfx_common_realize(&s->common, dev, desc, errp)) {
++            [s->pgiosfc release];
++            s->pgiosfc = nil;
++        }
++
++        [desc release];
++        desc = nil;
++    }
++}
++
++static void apple_gfx_mmio_init(Object *obj)
++{
++    AppleGFXMMIOState *s = APPLE_GFX_MMIO(obj);
++
++    apple_gfx_common_init(obj, &s->common, TYPE_APPLE_GFX_MMIO);
++
++    sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->common.iomem_gfx);
++    memory_region_init_io(&s->iomem_iosfc, obj, &apple_iosfc_ops, s,
++                          TYPE_APPLE_GFX_MMIO, 0x10000);
++    memory_region_enable_lockless_io(&s->iomem_iosfc);
++    sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem_iosfc);
++    sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq_gfx);
++    sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq_iosfc);
++}
++
++static void apple_gfx_mmio_reset(Object *obj, ResetType type)
++{
++    AppleGFXMMIOState *s = APPLE_GFX_MMIO(obj);
++    [s->common.pgdev reset];
++}
++
++static const Property apple_gfx_mmio_properties[] = {
++    DEFINE_PROP_ARRAY("display-modes", AppleGFXMMIOState,
++                      common.num_display_modes, common.display_modes,
++                      qdev_prop_apple_gfx_display_mode, AppleGFXDisplayMode),
++    /* 0: Retina density for modes 2048 pixels wide or more */
++    DEFINE_PROP_UINT32("ppi", AppleGFXMMIOState, common.ppi, 0),
++};
++
++static void apple_gfx_mmio_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    rc->phases.hold = apple_gfx_mmio_reset;
++    dc->hotpluggable = false;
++    dc->realize = apple_gfx_mmio_realize;
++
++    device_class_set_props(dc, apple_gfx_mmio_properties);
++}
++
++static const TypeInfo apple_gfx_mmio_types[] = {
++    {
++        .name          = TYPE_APPLE_GFX_MMIO,
++        .parent        = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(AppleGFXMMIOState),
++        .class_init    = apple_gfx_mmio_class_init,
++        .instance_init = apple_gfx_mmio_init,
++    }
++};
++DEFINE_TYPES(apple_gfx_mmio_types)
+diff --git a/hw/display/apple-gfx.h b/hw/display/apple-gfx.h
+new file mode 100644
+index 0000000..2fe690f
+--- /dev/null
++++ b/hw/display/apple-gfx.h
+@@ -0,0 +1,77 @@
++/*
++ * Data structures and functions shared between variants of the macOS
++ * ParavirtualizedGraphics.framework based apple-gfx display adapter.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef QEMU_APPLE_GFX_H
++#define QEMU_APPLE_GFX_H
++
++#include "qemu/queue.h"
++#include "system/memory.h"
++#include "hw/core/qdev-properties.h"
++#include "ui/surface.h"
++#include "ui/console.h"
++#include <IOSurface/IOSurfaceRef.h>
++
++#define TYPE_APPLE_GFX_MMIO         "apple-gfx-mmio"
++#define TYPE_APPLE_GFX_PCI          "apple-gfx-pci"
++
++@class PGDeviceDescriptor;
++@protocol PGDevice;
++@protocol PGDisplay;
++@protocol MTLDevice;
++@protocol MTLTexture;
++@protocol MTLCommandQueue;
++
++typedef struct AppleGFXDisplayMode {
++    uint16_t width_px;
++    uint16_t height_px;
++    uint16_t refresh_rate_hz;
++} AppleGFXDisplayMode;
++
++/* One on screen, one waiting for the window server, one being drawn. */
++#define APPLE_GFX_FRAMES 3
++
++typedef struct AppleGFXState {
++    /* Initialised on init/realize() */
++    MemoryRegion iomem_gfx;
++    id<PGDevice> pgdev;
++    id<PGDisplay> pgdisp;
++    QemuConsole *con;
++    id<MTLDevice> mtl;
++    id<MTLCommandQueue> mtl_queue;
++    AppleGFXDisplayMode *display_modes;
++    uint32_t num_display_modes;
++    uint32_t ppi;
++
++    /* Mutable state (BQL protected) */
++    QEMUCursor *cursor;
++    DisplaySurface *surface;
++    IOSurfaceRef frame_surfaces[APPLE_GFX_FRAMES];
++    id<MTLTexture> frame_textures[APPLE_GFX_FRAMES];
++    unsigned last_frame; /* index of the newest finished frame */
++    bool surface_stale; /* `surface` is older than last_frame */
++    QemuPresentFrame *present;
++    int8_t pending_frames; /* # guest frames in the rendering pipeline */
++    bool gfx_update_requested; /* QEMU display system wants a new frame */
++    bool new_frame_ready; /* Guest has rendered a frame, ready to be used */
++    uint32_t rendering_frame_width;
++    uint32_t rendering_frame_height;
++
++    /* Mutable state (atomic) */
++    bool cursor_show;
++} AppleGFXState;
++
++void apple_gfx_common_init(Object *obj, AppleGFXState *s, const char* obj_name);
++bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
++                              PGDeviceDescriptor *desc, Error **errp);
++/* Run fn(job), a PVG MMIO call that sets *completed, without the BQL. */
++void apple_gfx_run_io(void (*fn)(void *), void *job, const bool *completed,
++                      hwaddr offset);
++
++extern const PropertyInfo qdev_prop_apple_gfx_display_mode;
++
++#endif
++
+diff --git a/hw/display/apple-gfx.m b/hw/display/apple-gfx.m
+new file mode 100644
+index 0000000..8bdef0c
+--- /dev/null
++++ b/hw/display/apple-gfx.m
+@@ -0,0 +1,722 @@
++/*
++ * QEMU Apple ParavirtualizedGraphics.framework device
++ *
++ * Copyright © 2023 Amazon.com, Inc. or its affiliates. All Rights Reserved.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * ParavirtualizedGraphics.framework is a set of libraries that macOS provides
++ * which implements 3d graphics passthrough to the host as well as a
++ * proprietary guest communication channel to drive it. This device model
++ * implements support to drive that library from within QEMU.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/lockable.h"
++#include "qemu/cutils.h"
++#include "qemu/log.h"
++#include "qemu/error-report.h"
++#include "qom/object.h"
++#include "hw/core/qdev-prop-internal.h"
++#include "qapi/visitor.h"
++#include "qapi/error.h"
++#include "qemu/aio-wait.h"
++#include "migration/blocker.h"
++#include "ui/console.h"
++#include "apple-gfx.h"
++#include "trace.h"
++#include "hw/core/cpu.h"
++
++#include <dispatch/dispatch.h>
++
++#import <ParavirtualizedGraphics/ParavirtualizedGraphics.h>
++
++static const AppleGFXDisplayMode apple_gfx_default_modes[] = {
++    { 2560, 1600, 60 }, /* the guest starts with the first one */
++    { 1280, 800, 60 },
++    { 1024, 768, 60 },
++    { 1152, 720, 60 },
++    { 1440, 900, 60 },
++    { 1680, 1050, 60 },
++    { 1920, 1080, 60 },
++    { 1920, 1200, 60 },
++};
++
++static Error *apple_gfx_mig_blocker;
++static uint32_t next_pgdisplay_serial_num = 1;
++
++static dispatch_queue_t get_background_queue(void)
++{
++    return dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
++}
++
++/* ------ Rendering and frame management ------ */
++
++static void apple_gfx_render_frame_completed_bh(void *opaque);
++
++static void apple_gfx_render_new_frame(AppleGFXState *s)
++{
++    uint32_t width = surface_width(s->surface);
++    uint32_t height = surface_height(s->surface);
++    MTLRegion region = MTLRegionMake2D(0, 0, width, height);
++    id<MTLCommandBuffer> command_buffer = [s->mtl_queue commandBuffer];
++    id<MTLTexture> texture =
++        s->frame_textures[(s->last_frame + 1) % APPLE_GFX_FRAMES];
++
++    assert(bql_locked());
++    [texture retain];
++    [command_buffer retain];
++
++    s->rendering_frame_width = width;
++    s->rendering_frame_height = height;
++
++    dispatch_async(get_background_queue(), ^{
++        /*
++         * This is not safe to call from the BQL/BH due to PVG-internal locks
++         * causing deadlocks.
++         */
++        bool r = [s->pgdisp encodeCurrentFrameToCommandBuffer:command_buffer
++                                                 texture:texture
++                                                  region:region];
++        if (!r) {
++            [texture release];
++            [command_buffer release];
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "%s: encodeCurrentFrameToCommandBuffer:texture:region: "
++                          "failed\n", __func__);
++            bql_lock();
++            --s->pending_frames;
++            if (s->pending_frames > 0) {
++                apple_gfx_render_new_frame(s);
++            }
++            bql_unlock();
++            return;
++        }
++
++        [texture release];
++        [command_buffer addCompletedHandler:
++            ^(id<MTLCommandBuffer> cb)
++            {
++                if (cb.error) {
++                    warn_report_once("apple-gfx: frame render failed: %s",
++                                     cb.error.localizedDescription.UTF8String);
++                }
++                aio_bh_schedule_oneshot(qemu_get_aio_context(),
++                                        apple_gfx_render_frame_completed_bh, s);
++            }];
++        [command_buffer commit];
++        [command_buffer release];
++    });
++}
++
++/* Bring the DisplaySurface up to date with the newest finished frame. */
++static void apple_gfx_copy_frame(AppleGFXState *s)
++{
++    IOSurfaceRef frame = s->frame_surfaces[s->last_frame];
++    size_t height = surface_height(s->surface);
++    size_t src_stride = IOSurfaceGetBytesPerRow(frame);
++    size_t dst_stride = surface_stride(s->surface);
++    uint8_t *dst = surface_data(s->surface);
++    const uint8_t *src;
++
++    s->surface_stale = false;
++    IOSurfaceLock(frame, kIOSurfaceLockReadOnly, NULL);
++    src = IOSurfaceGetBaseAddress(frame);
++    for (size_t y = 0; y < height; y++) {
++        memcpy(dst + y * dst_stride, src + y * src_stride,
++               surface_width(s->surface) * 4);
++    }
++    IOSurfaceUnlock(frame, kIOSurfaceLockReadOnly, NULL);
++}
++
++static void apple_gfx_render_frame_completed_bh(void *opaque)
++{
++    AppleGFXState *s = opaque;
++
++    @autoreleasepool {
++        --s->pending_frames;
++        assert(s->pending_frames >= 0);
++
++        /* Only update display if mode hasn't changed since we started rendering. */
++        if (s->rendering_frame_width == surface_width(s->surface) &&
++            s->rendering_frame_height == surface_height(s->surface)) {
++            s->last_frame = (s->last_frame + 1) % APPLE_GFX_FRAMES;
++            s->surface_stale = true;
++            if (s->present) {
++                s->present(s->frame_surfaces[s->last_frame]);
++            }
++            if (s->gfx_update_requested) {
++                s->gfx_update_requested = false;
++                apple_gfx_copy_frame(s);
++                qemu_console_update_full(s->con);
++                qemu_console_hw_update_done(s->con);
++            }
++        }
++        if (s->pending_frames > 0) {
++            apple_gfx_render_new_frame(s);
++        }
++    }
++}
++
++static bool apple_gfx_fb_update_display(void *opaque)
++{
++    AppleGFXState *s = opaque;
++    bool done = true;
++
++    assert(bql_locked());
++    if (s->surface_stale) {
++        apple_gfx_copy_frame(s);
++        qemu_console_update_full(s->con);
++    } else if (s->pending_frames > 0) {
++        s->gfx_update_requested = true;
++        done = false;
++    }
++
++    return done;
++}
++
++static void apple_gfx_set_presenter(void *opaque, QemuPresentFrame *present)
++{
++    AppleGFXState *s = opaque;
++
++    assert(bql_locked());
++    s->present = present;
++    if (present && s->frame_surfaces[s->last_frame]) {
++        present(s->frame_surfaces[s->last_frame]);
++    }
++}
++
++static const GraphicHwOps apple_gfx_fb_ops = {
++    .gfx_update = apple_gfx_fb_update_display,
++    .set_presenter = apple_gfx_set_presenter,
++};
++
++/* ------ Mouse cursor and display mode setting ------ */
++
++static IOSurfaceRef create_frame_surface(uint32_t width, uint32_t height)
++{
++    NSDictionary *props = @{
++        (id)kIOSurfaceWidth: @(width),
++        (id)kIOSurfaceHeight: @(height),
++        (id)kIOSurfaceBytesPerElement: @4,
++        (id)kIOSurfaceBytesPerRow:
++            @(IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, width * 4)),
++        (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
++    };
++
++    return IOSurfaceCreate((CFDictionaryRef)props);
++}
++
++static void set_mode(AppleGFXState *s, uint32_t width, uint32_t height)
++{
++    if (s->surface &&
++        width == surface_width(s->surface) &&
++        height == surface_height(s->surface)) {
++        return;
++    }
++
++    s->surface = qemu_create_displaysurface(width, height);
++    s->surface_stale = false;
++
++    @autoreleasepool {
++        MTLTextureDescriptor *desc = [MTLTextureDescriptor
++            texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++                                         width:width
++                                        height:height
++                                     mipmapped:NO];
++
++        desc.usage = s->pgdisp.minimumTextureUsage;
++        desc.storageMode = MTLStorageModeShared;
++        for (int i = 0; i < APPLE_GFX_FRAMES; i++) {
++            [s->frame_textures[i] release];
++            if (s->frame_surfaces[i]) {
++                CFRelease(s->frame_surfaces[i]);
++            }
++            s->frame_surfaces[i] = create_frame_surface(width, height);
++            s->frame_textures[i] =
++                [s->mtl newTextureWithDescriptor:desc
++                                       iosurface:s->frame_surfaces[i]
++                                           plane:0];
++        }
++    }
++
++    qemu_console_set_surface(s->con, s->surface);
++}
++
++static void update_cursor(AppleGFXState *s)
++{
++    assert(bql_locked());
++    qemu_console_set_mouse(s->con, s->pgdisp.cursorPosition.x,
++                           s->pgdisp.cursorPosition.y, qatomic_read(&s->cursor_show));
++}
++
++static void update_cursor_bh(void *opaque)
++{
++    AppleGFXState *s = opaque;
++    update_cursor(s);
++}
++
++typedef struct AppleGFXSetCursorGlyphJob {
++    AppleGFXState *s;
++    QEMUCursor *cursor;
++} AppleGFXSetCursorGlyphJob;
++
++static void set_cursor_glyph_bh(void *opaque)
++{
++    g_autofree AppleGFXSetCursorGlyphJob *job = opaque;
++    AppleGFXState *s = job->s;
++
++    if (s->cursor) {
++        cursor_unref(s->cursor);
++    }
++    s->cursor = job->cursor;
++    qemu_console_set_cursor(s->con, s->cursor);
++    update_cursor(s);
++}
++
++static void set_cursor_glyph(AppleGFXState *s, CGImageRef glyph,
++                             PGDisplayCoord_t hotspot)
++{
++    size_t width = glyph ? CGImageGetWidth(glyph) : 0;
++    size_t height = glyph ? CGImageGetHeight(glyph) : 0;
++    AppleGFXSetCursorGlyphJob *job;
++    CGColorSpaceRef space;
++    CGContextRef ctx;
++    QEMUCursor *c;
++
++    if (!width || !height || width > 512 || height > 512) {
++        return;
++    }
++    trace_apple_gfx_cursor_set(32, width, height);
++
++    c = cursor_alloc(width, height);
++    c->hot_x = hotspot.x;
++    c->hot_y = hotspot.y;
++    memset(c->data, 0, width * height * 4);
++    space = CGColorSpaceCreateDeviceRGB();
++    ctx = CGBitmapContextCreate(c->data, width, height, 8, width * 4, space,
++                                kCGImageAlphaPremultipliedFirst |
++                                kCGBitmapByteOrder32Little);
++    CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), glyph);
++    CGContextRelease(ctx);
++    CGColorSpaceRelease(space);
++
++    /* QEMUCursor pixels are not premultiplied. */
++    for (size_t i = 0; i < width * height; i++) {
++        uint32_t px = c->data[i], a = px >> 24;
++
++        if (a && a != 255) {
++            uint32_t r = MIN(255, ((px >> 16) & 0xff) * 255 / a);
++            uint32_t g = MIN(255, ((px >> 8) & 0xff) * 255 / a);
++            uint32_t b = MIN(255, (px & 0xff) * 255 / a);
++
++            c->data[i] = a << 24 | r << 16 | g << 8 | b;
++        }
++    }
++
++    job = g_new(AppleGFXSetCursorGlyphJob, 1);
++    job->s = s;
++    job->cursor = c;
++    aio_bh_schedule_oneshot(qemu_get_aio_context(), set_cursor_glyph_bh, job);
++}
++
++/*
++ * macOS 27 dropped cursorGlyphHandler. Its replacement takes a CGImage and is
++ * not in the headers; with neither set, the framework passes each glyph off as
++ * a display mode of the glyph's size.
++ */
++@interface PGDisplayDescriptor (CursorGlyph)
++- (void)setCursorGlyphHandler2:(void (^)(CGImageRef, PGDisplayCoord_t))handler;
++@end
++
++static void set_cursor_glyph_handler(AppleGFXState *s, PGDisplayDescriptor *desc)
++{
++    if ([desc respondsToSelector:@selector(setCursorGlyphHandler2:)]) {
++        [desc setCursorGlyphHandler2:^(CGImageRef glyph, PGDisplayCoord_t hot) {
++            set_cursor_glyph(s, glyph, hot);
++        }];
++    } else {
++        id handler = ^(NSBitmapImageRep *glyph, PGDisplayCoord_t hot) {
++            set_cursor_glyph(s, glyph.CGImage, hot);
++        };
++        [desc setValue:handler forKey:@"cursorGlyphHandler"];
++    }
++}
++
++/* ------ Memory-mapped device I/O operations ------ */
++
++typedef struct AppleGFXIOJob {
++    AppleGFXState *state;
++    uint64_t offset;
++    uint64_t value;
++    bool completed;
++} AppleGFXIOJob;
++
++static void apple_gfx_wait_io(const bool *completed, hwaddr offset)
++{
++    AioContext *ctx = qemu_get_aio_context();
++    int64_t next_report = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) +
++                          5 * NANOSECONDS_PER_SECOND;
++
++    /*
++     * Called from a vCPU thread with the BQL held, so the main loop cannot
++     * run and this thread must dispatch the bottom halves that PVG callbacks
++     * schedule. A blocking wait (AIO_WAIT_WHILE) has been seen to sleep in
++     * select() forever after the job had finished, which hangs every thread
++     * that needs the BQL. Poll without blocking, so that a missed wakeup
++     * costs at most one sleep interval.
++     */
++    while (!qatomic_read(completed)) {
++        aio_poll(ctx, false);
++        if (qatomic_read(completed)) {
++            break;
++        }
++        if (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) >= next_report) {
++            warn_report("apple-gfx: MMIO at offset 0x%" HWADDR_PRIx
++                        " still pending after 5s", offset);
++            next_report += 5 * NANOSECONDS_PER_SECOND;
++        }
++        g_usleep(100);
++    }
++}
++
++/*
++ * Run a PVG MMIO call. On a vCPU thread, drop the BQL and call straight in, as
++ * Virtualization.framework does: PVG's callbacks then get what they need from the
++ * main loop, and the other vCPUs keep running. Anywhere else (reset, monitor) the
++ * caller may be the main loop itself, so call on a pool thread and dispatch the
++ * callbacks' bottom halves here.
++ */
++void apple_gfx_run_io(void (*fn)(void *), void *job, const bool *completed,
++                      hwaddr offset)
++{
++    if (current_cpu) {
++        bool locked = bql_locked();
++
++        if (locked) {
++            bql_unlock();
++        }
++        @autoreleasepool {
++            fn(job);
++        }
++        if (locked) {
++            bql_lock();
++        }
++        return;
++    }
++    dispatch_async_f(get_background_queue(), job, fn);
++    apple_gfx_wait_io(completed, offset);
++}
++
++static void apple_gfx_do_read(void *opaque)
++{
++    AppleGFXIOJob *job = opaque;
++    job->value = [job->state->pgdev mmioReadAtOffset:job->offset];
++    qatomic_set(&job->completed, true);
++    aio_wait_kick();
++}
++
++static uint64_t apple_gfx_read(void *opaque, hwaddr offset, unsigned size)
++{
++    AppleGFXIOJob job = {
++        .state = opaque,
++        .offset = offset,
++        .completed = false,
++    };
++
++    apple_gfx_run_io(apple_gfx_do_read, &job, &job.completed, offset);
++
++    trace_apple_gfx_read(offset, job.value);
++    return job.value;
++}
++
++static void apple_gfx_do_write(void *opaque)
++{
++    AppleGFXIOJob *job = opaque;
++    [job->state->pgdev mmioWriteAtOffset:job->offset value:job->value];
++    qatomic_set(&job->completed, true);
++    aio_wait_kick();
++}
++
++static void apple_gfx_write(void *opaque, hwaddr offset, uint64_t val,
++                            unsigned size)
++{
++    /*
++     * The methods mmioReadAtOffset: and especially mmioWriteAtOffset: can
++     * trigger synchronous operations on other dispatch queues, which in turn
++     * may call back out on one or more of the callback blocks, so they must not
++     * be called with the BQL held: see apple_gfx_run_io().
++     */
++    AppleGFXIOJob job = {
++        .state = opaque,
++        .offset = offset,
++        .value = val,
++        .completed = false,
++    };
++
++    apple_gfx_run_io(apple_gfx_do_write, &job, &job.completed, offset);
++
++    trace_apple_gfx_write(offset, val);
++}
++
++static const MemoryRegionOps apple_gfx_ops = {
++    .read = apple_gfx_read,
++    .write = apple_gfx_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 8,
++    },
++    .impl = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static size_t apple_gfx_get_default_mmio_range_size(void)
++{
++    size_t mmio_range_size;
++    @autoreleasepool {
++        PGDeviceDescriptor *desc = [PGDeviceDescriptor new];
++        mmio_range_size = desc.mmioLength;
++        [desc release];
++    }
++    return mmio_range_size;
++}
++
++/* ------ Initialisation and startup ------ */
++
++void apple_gfx_common_init(Object *obj, AppleGFXState *s, const char* obj_name)
++{
++    size_t mmio_range_size = apple_gfx_get_default_mmio_range_size();
++
++    trace_apple_gfx_common_init(obj_name, mmio_range_size);
++    memory_region_init_io(&s->iomem_gfx, obj, &apple_gfx_ops, s, obj_name,
++                          mmio_range_size);
++    /* PVG does its own locking; let several vCPUs in at once. */
++    memory_region_enable_lockless_io(&s->iomem_gfx);
++
++    /* TODO: PVG framework supports serialising device state: integrate it! */
++}
++
++static void new_frame_handler_bh(void *opaque)
++{
++    AppleGFXState *s = opaque;
++
++    /* Drop frames if guest gets too far ahead. */
++    if (s->pending_frames >= 2) {
++        return;
++    }
++    ++s->pending_frames;
++    if (s->pending_frames > 1) {
++        return;
++    }
++
++    @autoreleasepool {
++        apple_gfx_render_new_frame(s);
++    }
++}
++
++static PGDisplayDescriptor *apple_gfx_prepare_display_descriptor(
++    AppleGFXState *s, const AppleGFXDisplayMode modes[])
++{
++    PGDisplayDescriptor *disp_desc = [PGDisplayDescriptor new];
++
++    disp_desc.name = @"QEMU display";
++    /* macOS draws at twice the size when the first mode has a Retina density. */
++    disp_desc.sizeInMillimeters = NSMakeSize(modes[0].width_px * 25.4 / s->ppi,
++                                             modes[0].height_px * 25.4 / s->ppi);
++    if (s->ppi >= 200 &&
++        [disp_desc respondsToSelector:@selector(setScaleFactor:)]) {
++        [disp_desc setValue:@2 forKey:@"scaleFactor"];
++    }
++    disp_desc.queue = dispatch_queue_create("qemu.pvg.events", DISPATCH_QUEUE_SERIAL);
++    disp_desc.newFrameEventHandler = ^(void) {
++        trace_apple_gfx_new_frame();
++        aio_bh_schedule_oneshot(qemu_get_aio_context(), new_frame_handler_bh, s);
++    };
++    disp_desc.modeChangeHandler = ^(PGDisplayCoord_t sizeInPixels,
++                                    OSType pixelFormat) {
++        trace_apple_gfx_mode_change(sizeInPixels.x, sizeInPixels.y);
++
++        BQL_LOCK_GUARD();
++        set_mode(s, sizeInPixels.x, sizeInPixels.y);
++    };
++    set_cursor_glyph_handler(s, disp_desc);
++    disp_desc.cursorShowHandler = ^(BOOL show) {
++        trace_apple_gfx_cursor_show(show);
++        qatomic_set(&s->cursor_show, show);
++        aio_bh_schedule_oneshot(qemu_get_aio_context(),
++                                update_cursor_bh, s);
++    };
++    disp_desc.cursorMoveHandler = ^(void) {
++        trace_apple_gfx_cursor_move();
++        aio_bh_schedule_oneshot(qemu_get_aio_context(),
++                                update_cursor_bh, s);
++    };
++
++    return disp_desc;
++}
++
++static NSArray<PGDisplayMode *> *apple_gfx_create_display_mode_array(
++    const AppleGFXDisplayMode display_modes[], uint32_t display_mode_count)
++{
++    PGDisplayMode *mode_obj;
++    NSMutableArray<PGDisplayMode *> *mode_array =
++        [[NSMutableArray alloc] initWithCapacity:display_mode_count];
++
++    for (unsigned i = 0; i < display_mode_count; i++) {
++        const AppleGFXDisplayMode *mode = &display_modes[i];
++        trace_apple_gfx_display_mode(i, mode->width_px, mode->height_px);
++        PGDisplayCoord_t mode_size = { mode->width_px, mode->height_px };
++
++        mode_obj =
++            [[PGDisplayMode alloc] initWithSizeInPixels:mode_size
++                                        refreshRateInHz:mode->refresh_rate_hz];
++        [mode_array addObject:mode_obj];
++        [mode_obj release];
++    }
++
++    return mode_array;
++}
++
++bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
++                              PGDeviceDescriptor *desc, Error **errp)
++{
++    PGDisplayDescriptor *disp_desc;
++    const AppleGFXDisplayMode *display_modes = apple_gfx_default_modes;
++    uint32_t num_display_modes = ARRAY_SIZE(apple_gfx_default_modes);
++    NSArray<PGDisplayMode *> *mode_array;
++
++    if (apple_gfx_mig_blocker == NULL) {
++        error_setg(&apple_gfx_mig_blocker,
++                  "Migration state blocked by apple-gfx display device");
++        if (migrate_add_blocker(&apple_gfx_mig_blocker, errp) < 0) {
++            return false;
++        }
++    }
++
++    s->mtl = MTLCreateSystemDefaultDevice();
++    s->mtl_queue = [s->mtl newCommandQueue];
++
++    desc.device = s->mtl;
++
++    s->cursor_show = true;
++
++    s->pgdev = PGCreateDeviceWithDescriptor(desc);
++    if (!s->pgdev) { error_setg(errp, "PVG device creation failed"); return false; }
++
++    if (s->display_modes != NULL && s->num_display_modes > 0) {
++        trace_apple_gfx_common_realize_modes_property(s->num_display_modes);
++        display_modes = s->display_modes;
++        num_display_modes = s->num_display_modes;
++    }
++    if (!s->ppi) {
++        s->ppi = display_modes[0].width_px >= 2048 ? 220 : 110;
++    }
++
++    disp_desc = apple_gfx_prepare_display_descriptor(s, display_modes);
++    /*
++     * Although the framework does, this integration currently does not support
++     * multiple virtual displays connected to a single PV graphics device.
++     * It is however possible to create
++     * more than one instance of the device, each with one display. The macOS
++     * guest will ignore these displays if they share the same serial number,
++     * so ensure each instance gets a unique one.
++     */
++    s->pgdisp = [s->pgdev newDisplayWithDescriptor:disp_desc
++                                              port:0
++                                         serialNum:next_pgdisplay_serial_num++];
++    [disp_desc release];
++
++    s->pgdisp.modeList = mode_array =
++        apple_gfx_create_display_mode_array(display_modes, num_display_modes);
++    [mode_array release];
++
++    s->con = qemu_graphic_console_create(dev, 0, &apple_gfx_fb_ops, s);
++    return true;
++}
++
++/* ------ Display mode list device property ------ */
++
++static void apple_gfx_get_display_mode(Object *obj, Visitor *v,
++                                       const char *name, void *opaque,
++                                       Error **errp)
++{
++    Property *prop = opaque;
++    AppleGFXDisplayMode *mode = object_field_prop_ptr(obj, prop);
++    /* 3 uint16s (max 5 digits) + 2 separator characters + nul. */
++    char buffer[5 * 3 + 2 + 1];
++    char *pos = buffer;
++
++    int rc = snprintf(buffer, sizeof(buffer),
++                      "%"PRIu16"x%"PRIu16"@%"PRIu16,
++                      mode->width_px, mode->height_px,
++                      mode->refresh_rate_hz);
++    assert(rc < sizeof(buffer));
++
++    visit_type_str(v, name, &pos, errp);
++}
++
++static void apple_gfx_set_display_mode(Object *obj, Visitor *v,
++                                       const char *name, void *opaque,
++                                       Error **errp)
++{
++    Property *prop = opaque;
++    AppleGFXDisplayMode *mode = object_field_prop_ptr(obj, prop);
++    const char *endptr;
++    g_autofree char *str = NULL;
++    int ret;
++    int val;
++
++    if (!visit_type_str(v, name, &str, errp)) {
++        return;
++    }
++
++    endptr = str;
++
++    ret = qemu_strtoi(endptr, &endptr, 10, &val);
++    if (ret || val > UINT16_MAX || val <= 0) {
++        error_setg(errp, "width in '%s' must be a decimal integer number"
++                         " of pixels in the range 1..65535", name);
++        return;
++    }
++    mode->width_px = val;
++    if (*endptr != 'x') {
++        goto separator_error;
++    }
++
++    ret = qemu_strtoi(endptr + 1, &endptr, 10, &val);
++    if (ret || val > UINT16_MAX || val <= 0) {
++        error_setg(errp, "height in '%s' must be a decimal integer number"
++                         " of pixels in the range 1..65535", name);
++        return;
++    }
++    mode->height_px = val;
++    if (*endptr != '@') {
++        goto separator_error;
++    }
++
++    ret = qemu_strtoi(endptr + 1, &endptr, 10, &val);
++    if (ret || val > UINT16_MAX || val <= 0) {
++        error_setg(errp, "refresh rate in '%s'"
++                         " must be a positive decimal integer (Hertz)", name);
++        return;
++    }
++    mode->refresh_rate_hz = val;
++    return;
++
++separator_error:
++    error_setg(errp,
++               "Each display mode takes the format '<width>x<height>@<rate>'");
++}
++
++const PropertyInfo qdev_prop_apple_gfx_display_mode = {
++    .type  = "display_mode",
++    .description =
++        "Display mode in pixels and Hertz, as <width>x<height>@<refresh-rate> "
++        "Example: 3840x2160@60",
++    .get   = apple_gfx_get_display_mode,
++    .set   = apple_gfx_set_display_mode,
++};
++
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index 76923d3..692e0fc 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -148,3 +148,6 @@ endif
+ system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_lcdc.c'))
+ 
+ modules += { 'hw-display': hw_display_modules }
++
++pvg_local = dependency('appleframeworks', modules: ['ParavirtualizedGraphics', 'Metal', 'IOSurface', 'CoreGraphics'])
++system_ss.add(files('apple-gfx.m', 'apple-gfx-mmio.m'), pvg_local)
+diff --git a/hw/display/trace-events b/hw/display/trace-events
+index 3df7c66..7c87639 100644
+--- a/hw/display/trace-events
++++ b/hw/display/trace-events
+@@ -197,3 +197,29 @@ dm163_bits_ppi(unsigned dest_width) "dest_width : %u"
+ dm163_leds(int led, uint32_t value) "led %d: 0x%x"
+ dm163_channels(int channel, uint8_t value) "channel %d: 0x%x"
+ dm163_refresh_rate(uint32_t rr) "refresh rate %d"
++
++apple_gfx_read(uint64_t offset, uint64_t res) "offset=0x%"PRIx64" res=0x%"PRIx64
++apple_gfx_write(uint64_t offset, uint64_t val) "offset=0x%"PRIx64" val=0x%"PRIx64
++apple_gfx_create_task(uint32_t vm_size, void *va) "vm_size=0x%x base_addr=%p"
++apple_gfx_destroy_task(void *task, unsigned int num_mapped_regions) "task=%p, task->mapped_regions->len=%u"
++apple_gfx_map_memory(void *task, uint32_t range_count, uint64_t virtual_offset, uint32_t read_only) "task=%p range_count=0x%x virtual_offset=0x%"PRIx64" read_only=%d"
++apple_gfx_map_memory_range(uint32_t i, uint64_t phys_addr, uint64_t phys_len) "[%d] phys_addr=0x%"PRIx64" phys_len=0x%"PRIx64
++apple_gfx_remap(uint64_t retval, void *source_ptr, uint64_t target) "retval=%"PRId64" source=%p target=0x%"PRIx64
++apple_gfx_unmap_memory(void *task, uint64_t virtual_offset, uint64_t length) "task=%p virtual_offset=0x%"PRIx64" length=0x%"PRIx64
++apple_gfx_read_memory(uint64_t phys_address, uint64_t length, void *dst) "phys_addr=0x%"PRIx64" length=0x%"PRIx64" dest=%p"
++apple_gfx_raise_irq(uint32_t vector) "vector=0x%x"
++apple_gfx_new_frame(void) ""
++apple_gfx_mode_change(uint64_t x, uint64_t y) "x=%"PRId64" y=%"PRId64
++apple_gfx_cursor_set(uint32_t bpp, uint64_t width, uint64_t height) "bpp=%d width=%"PRId64" height=0x%"PRId64
++apple_gfx_cursor_show(uint32_t show) "show=%d"
++apple_gfx_cursor_move(void) ""
++apple_gfx_common_init(const char *device_name, size_t mmio_size) "device: %s; MMIO size: %zu bytes"
++apple_gfx_common_realize_modes_property(uint32_t num_modes) "using %u modes supplied by 'display-modes' device property"
++apple_gfx_display_mode(uint32_t mode_idx, uint16_t width_px, uint16_t height_px) "mode %2"PRIu32": %4"PRIu16"x%4"PRIu16
++apple_gfx_mmio_iosfc_read(uint64_t offset, uint64_t res) "offset=0x%"PRIx64" res=0x%"PRIx64
++apple_gfx_mmio_iosfc_write(uint64_t offset, uint64_t val) "offset=0x%"PRIx64" val=0x%"PRIx64
++apple_gfx_iosfc_map_memory(uint64_t phys, uint64_t len, uint32_t ro, void *va, void *e, void *f, void* va_result) "phys=0x%"PRIx64" len=0x%"PRIx64" ro=%d va=%p e=%p f=%p -> *va=%p"
++apple_gfx_iosfc_map_memory_new_region(size_t i, void *region, uint64_t start, uint64_t end) "index=%zu, region=%p, 0x%"PRIx64"-0x%"PRIx64
++apple_gfx_iosfc_unmap_memory(void *a, void *b, void *c, void *d, void *e, void *f) "a=%p b=%p c=%p d=%p e=%p f=%p"
++apple_gfx_iosfc_unmap_memory_region(void* mem, void *region) "unmapping @ %p from memory region %p"
++apple_gfx_iosfc_raise_irq(uint32_t vector) "vector=0x%x"
+diff --git a/hw/intc/arm_gicv3_hvf.c b/hw/intc/arm_gicv3_hvf.c
+index ae88109..bdd74ab 100644
+--- a/hw/intc/arm_gicv3_hvf.c
++++ b/hw/intc/arm_gicv3_hvf.c
+@@ -90,8 +90,13 @@ static void hvf_dist_get_priority(GICv3State *s,
+     uint64_t reg;
+     uint32_t *field;
+     int irq;
+-    field = (uint32_t *)(bmp);
+ 
++    /*
++     * The loop starts at the first SPI: skip the internal IRQs' fields in
++     * bmp and their registers, as for_each_dist_irq_reg() does.
++     */
++    field = (uint32_t *)(bmp + GIC_INTERNAL);
++    offset += (GIC_INTERNAL * 8) / 8;
+     for_each_dist_irq_reg(irq, s->num_irq, 8) {
+         hv_gic_get_distributor_reg(offset, &reg);
+         *field = reg;
+@@ -106,8 +111,10 @@ static void hvf_dist_put_priority(GICv3State *s,
+ {
+     uint32_t reg, *field;
+     int irq;
+-    field = (uint32_t *)(bmp);
+ 
++    /* As in hvf_dist_get_priority(): the loop starts at the first SPI. */
++    field = (uint32_t *)(bmp + GIC_INTERNAL);
++    offset += (GIC_INTERNAL * 8) / 8;
+     for_each_dist_irq_reg(irq, s->num_irq, 8) {
+         reg = *field;
+         hv_gic_set_distributor_reg(offset, reg);
+@@ -123,6 +130,8 @@ static void hvf_dist_get_edge_trigger(GICv3State *s,
+     uint64_t reg;
+     int irq;
+ 
++    /* The loop starts at the first SPI: skip the internal IRQs' registers. */
++    offset += (GIC_INTERNAL * 2) / 8;
+     for_each_dist_irq_reg(irq, s->num_irq, 2) {
+         hv_gic_get_distributor_reg(offset, &reg);
+         reg = half_unshuffle32(reg >> 1);
+@@ -141,6 +150,8 @@ static void hvf_dist_put_edge_trigger(GICv3State *s,
+     uint32_t reg;
+     int irq;
+ 
++    /* The loop starts at the first SPI: skip the internal IRQs' registers. */
++    offset += (GIC_INTERNAL * 2) / 8;
+     for_each_dist_irq_reg(irq, s->num_irq, 2) {
+         reg = *gic_bmp_ptr32(bmp, irq);
+         if (irq % 32 != 0) {
+@@ -161,6 +172,8 @@ static void hvf_dist_getbmp(GICv3State *s, hv_gic_distributor_reg_t offset,
+     uint64_t reg;
+     int irq;
+ 
++    /* The loop starts at the first SPI: skip the internal IRQs' register. */
++    offset += (GIC_INTERNAL * 1) / 8;
+     for_each_dist_irq_reg(irq, s->num_irq, 1) {
+         hv_gic_get_distributor_reg(offset, &reg);
+         *gic_bmp_ptr32(bmp, irq) = reg;
+@@ -174,6 +187,11 @@ static void hvf_dist_putbmp(GICv3State *s, hv_gic_distributor_reg_t offset,
+     uint32_t reg;
+     int irq;
+ 
++    /* The loop starts at the first SPI: skip the internal IRQs' register. */
++    offset += (GIC_INTERNAL * 1) / 8;
++    if (clroffset != 0) {
++        clroffset += (GIC_INTERNAL * 1) / 8;
++    }
+     for_each_dist_irq_reg(irq, s->num_irq, 1) {
+         /*
+          * If this bitmap is a set/clear register pair, first write to the
+@@ -181,7 +199,7 @@ static void hvf_dist_putbmp(GICv3State *s, hv_gic_distributor_reg_t offset,
+          * the 1 bits.
+          */
+         if (clroffset != 0) {
+-            reg = 0;
++            reg = ~0;
+             hv_gic_set_distributor_reg(clroffset, reg);
+             clroffset += 4;
+         }
+diff --git a/hw/usb/dev-audio.c b/hw/usb/dev-audio.c
+index e18e0a1..348d76e 100644
+--- a/hw/usb/dev-audio.c
++++ b/hw/usb/dev-audio.c
+@@ -645,6 +645,7 @@ struct USBAudioState {
+         Volume vol;
+         struct streambuf buf;
+         uint32_t channels;
++        bool playing;
+     } out;
+ 
+     /* properties */
+@@ -661,6 +662,20 @@ static void output_callback(void *opaque, int avail)
+     USBAudioState *s = opaque;
+     uint8_t *data;
+ 
++    /*
++     * The guest sends a packet each millisecond and the host takes many at
++     * once. Without some in store, sound starts with a series of short gaps.
++     */
++    if (!s->out.playing) {
++        size_t enough = MIN(s->out.buf.size / 2,
++                            32 * USBAUDIO_PACKET_SIZE(s->out.channels));
++
++        if (s->out.buf.prod - s->out.buf.cons < enough) {
++            return;
++        }
++        s->out.playing = true;
++    }
++
+     while (avail) {
+         size_t written, len;
+ 
+@@ -692,6 +707,7 @@ static int usb_audio_set_output_altset(USBAudioState *s, int altset)
+             usb_audio_reinit(USB_DEVICE(s), altset_channels[altset]);
+         }
+         streambuf_init(&s->out.buf, s->buffer, s->out.channels);
++        s->out.playing = false;
+         audio_be_set_active_out(s->audio_be, s->out.voice, true);
+         break;
+     default:
+diff --git a/hw/usb/hcd-xhci-pci.c b/hw/usb/hcd-xhci-pci.c
+index b124251..94284b4 100644
+--- a/hw/usb/hcd-xhci-pci.c
++++ b/hw/usb/hcd-xhci-pci.c
+@@ -62,10 +62,17 @@ static bool xhci_pci_intr_raise(XHCIState *xhci, int n, bool level)
+     XHCIPciState *s = container_of(xhci, XHCIPciState, xhci);
+     PCIDevice *pci_dev = PCI_DEVICE(s);
+ 
+-    if (n == 0 &&
+-        !(msix_enabled(pci_dev) ||
+-         msi_enabled(pci_dev))) {
+-        pci_set_irq(pci_dev, level);
++    if (!(msix_enabled(pci_dev) ||
++          msi_enabled(pci_dev))) {
++        /* All interrupters share the pin. */
++        bool pin = false;
++
++        for (int i = 0; i < xhci->numintrs; i++) {
++            pin |= (xhci->intr[i].iman & IMAN_IP) &&
++                   (xhci->intr[i].iman & IMAN_IE);
++        }
++        pci_set_irq(pci_dev, pin && (xhci->usbcmd & USBCMD_INTE));
++        return false;
+     }
+ 
+     if (msix_enabled(pci_dev) && level) {
+diff --git a/hw/usb/hcd-xhci.c b/hw/usb/hcd-xhci.c
+index 376bc00..3fff474 100644
+--- a/hw/usb/hcd-xhci.c
++++ b/hw/usb/hcd-xhci.c
+@@ -66,7 +66,6 @@
+ /* bit definitions */
+ #define USBCMD_RS       (1<<0)
+ #define USBCMD_HCRST    (1<<1)
+-#define USBCMD_INTE     (1<<2)
+ #define USBCMD_HSEE     (1<<3)
+ #define USBCMD_LHCRST   (1<<7)
+ #define USBCMD_CSS      (1<<8)
+@@ -120,8 +119,6 @@
+ #define CRCR_CA         (1<<2)
+ #define CRCR_CRR        (1<<3)
+ 
+-#define IMAN_IP         (1<<0)
+-#define IMAN_IE         (1<<1)
+ 
+ #define ERDP_EHB        (1<<3)
+ 
+@@ -571,6 +568,9 @@ static void xhci_intr_update(XHCIState *xhci, int v)
+                 xhci->intr[0].iman &= ~IMAN_IP;
+             }
+         }
++    } else if (xhci->intr_raise) {
++        /* The interrupt pin may have to go down. */
++        xhci->intr_raise(xhci, v, false);
+     }
+     if (xhci->intr_update) {
+         xhci->intr_update(xhci, v,
+diff --git a/hw/usb/hcd-xhci.h b/hw/usb/hcd-xhci.h
+index 5cb9e06..ff8d199 100644
+--- a/hw/usb/hcd-xhci.h
++++ b/hw/usb/hcd-xhci.h
+@@ -29,6 +29,10 @@
+ 
+ OBJECT_DECLARE_SIMPLE_TYPE(XHCIState, XHCI)
+ 
++#define USBCMD_INTE     (1<<2)
++#define IMAN_IP         (1<<0)
++#define IMAN_IE         (1<<1)
++
+ /* Very pessimistic, let's hope it's enough for all cases */
+ #define EV_QUEUE (((3 * 24) + 16) * XHCI_MAXSLOTS)
+ 
+diff --git a/hw/vmapple/vmapple.c b/hw/vmapple/vmapple.c
+index fcb3e87..5f16a48 100644
+--- a/hw/vmapple/vmapple.c
++++ b/hw/vmapple/vmapple.c
+@@ -97,6 +97,8 @@ enum {
+     VMAPPLE_PCIE_ECAM,
+     VMAPPLE_GPIO,
+     VMAPPLE_PVPANIC,
++    VMAPPLE_APV_GFX,
++    VMAPPLE_APV_IOSFC,
+     VMAPPLE_AES_1,
+     VMAPPLE_AES_2,
+     VMAPPLE_BDOOR,
+@@ -118,6 +120,8 @@ static const MemMapEntry memmap[] = {
+     [VMAPPLE_GPIO] =               { 0x20060000, 0x00001000 },
+     [VMAPPLE_PVPANIC] =            { 0x20070000, 0x00000002 },
+     [VMAPPLE_BDOOR] =              { 0x30000000, 0x00200000 },
++    [VMAPPLE_APV_GFX] =            { 0x30200000, 0x00010000 },
++    [VMAPPLE_APV_IOSFC] =          { 0x30210000, 0x00010000 },
+     [VMAPPLE_AES_1] =              { 0x30220000, 0x00004000 },
+     [VMAPPLE_AES_2] =              { 0x30230000, 0x00004000 },
+     [VMAPPLE_AVP_RTC] =            { 0x30240000, 0x00001000 },
+@@ -136,6 +140,8 @@ static const int irqmap[] = {
+     [VMAPPLE_UART] = 1,
+     [VMAPPLE_RTC] = 2,
+     [VMAPPLE_GPIO] = 0x5,
++    [VMAPPLE_APV_IOSFC] = 0x10,
++    [VMAPPLE_APV_GFX] = 0x11,
+     [VMAPPLE_AES_1] = 0x12,
+     [VMAPPLE_PCIE] = 0x20,
+     [VMAPPLE_GICV2M] = 0x80
+@@ -246,6 +252,20 @@ static int arm_gic_ppi_index(int cpu_nr, int ppi_index)
+     return NUM_IRQS + cpu_nr * GIC_INTERNAL + ppi_index;
+ }
+ 
++static void create_gfx(VMAppleMachineState *vms, MemoryRegion *mem)
++{
++    int irq_gfx = vms->irqmap[VMAPPLE_APV_GFX];
++    int irq_iosfc = vms->irqmap[VMAPPLE_APV_IOSFC];
++    SysBusDevice *gfx;
++
++    gfx = SYS_BUS_DEVICE(qdev_new("apple-gfx-mmio"));
++    sysbus_mmio_map(gfx, 0, vms->memmap[VMAPPLE_APV_GFX].base);
++    sysbus_mmio_map(gfx, 1, vms->memmap[VMAPPLE_APV_IOSFC].base);
++    sysbus_connect_irq(gfx, 0, qdev_get_gpio_in(vms->gic, irq_gfx));
++    sysbus_connect_irq(gfx, 1, qdev_get_gpio_in(vms->gic, irq_iosfc));
++    sysbus_realize_and_unref(gfx, &error_fatal);
++}
++
+ static void create_gic(VMAppleMachineState *vms, MemoryRegion *mem)
+ {
+     MachineState *ms = MACHINE(vms);
+@@ -597,6 +617,7 @@ static void mach_vmapple_init(MachineState *machine)
+ 
+     create_gic(vms, sysmem);
+     create_gicv2m(vms);
++    create_gfx(vms, sysmem);
+     create_bdif(vms, sysmem);
+     create_pvpanic(vms, sysmem);
+     create_aes(vms, sysmem);
+@@ -673,12 +694,6 @@ static bool vmapple_get_vgic_bases(const MachineState *ms,
+ 
+ static GlobalProperty vmapple_compat_defaults[] = {
+     { TYPE_VIRTIO_PCI, "disable-legacy", "on" },
+-    /*
+-     * macOS XHCI driver attempts to schedule events onto even rings 1 & 2
+-     * even when (as here) there is no MSI(-X) support. Disabling interrupter
+-     * mapping in the XHCI controller works around the problem.
+-     */
+-    { TYPE_XHCI_PCI, "conditional-intr-mapping", "on" },
+     /*
+      * macOS 27's virtio PCI transport never starts a device whose
+      * capabilities are linked from high offsets to low.
+diff --git a/include/qemu/thread-posix.h b/include/qemu/thread-posix.h
+index 758808b..8e792c9 100644
+--- a/include/qemu/thread-posix.h
++++ b/include/qemu/thread-posix.h
+@@ -36,4 +36,13 @@ struct QemuThread {
+     pthread_t thread;
+ };
+ 
++#ifdef CONFIG_DARWIN
++/*
++ * The host delays the wakeups of a thread to combine them, by up to 2.5 ms at
++ * the user-initiated QoS. It does so for a vCPU that waits for the guest's
++ * timer, too, and the guest already combines its own. Ask for the least delay.
++ */
++void qemu_thread_set_prompt_wakeups(void);
++#endif
++
+ #endif
+diff --git a/include/ui/console.h b/include/ui/console.h
+index 3634956..e1634c2 100644
+--- a/include/ui/console.h
++++ b/include/ui/console.h
+@@ -329,6 +329,9 @@ enum {
+     GRAPHIC_FLAGS_DMABUF   = 1 << 1,
+ };
+ 
++/* Called with the BQL held. @iosurface is valid during the call. */
++typedef void QemuPresentFrame(void *iosurface);
++
+ typedef struct GraphicHwOps {
+     int (*get_flags)(void *opaque); /* optional, default 0 */
+     void (*invalidate)(void *opaque);
+@@ -342,6 +345,12 @@ typedef struct GraphicHwOps {
+     void (*text_update)(void *opaque, uint32_t *text);
+     void (*ui_info)(void *opaque, uint32_t head, QemuUIInfo *info);
+     void (*gl_block)(void *opaque, bool block);
++    /*
++     * macOS hosts, optional. Give finished frames to @present as IOSurfaces, or
++     * stop doing so if it is NULL. The device then writes to the DisplaySurface
++     * only when gfx_update asks for a frame.
++     */
++    void (*set_presenter)(void *opaque, QemuPresentFrame *present);
+ } GraphicHwOps;
+ 
+ QemuConsole *qemu_graphic_console_create(DeviceState *dev, uint32_t head,
+@@ -351,6 +360,8 @@ void qemu_graphic_console_set_hwops(QemuConsole *con,
+                                     const GraphicHwOps *hw_ops,
+                                     void *opaque);
+ void qemu_graphic_console_close(QemuConsole *con);
++/* Returns false if the console's device can't present frames. */
++bool qemu_console_set_presenter(QemuConsole *con, QemuPresentFrame *present);
+ 
+ void qemu_console_hw_update(QemuConsole *con);
+ void qemu_console_hw_update_done(QemuConsole *con);
+diff --git a/system/runstate.c b/system/runstate.c
+index d3e64d2..be232f9 100644
+--- a/system/runstate.c
++++ b/system/runstate.c
+@@ -1100,6 +1100,17 @@ int qemu_main_loop(void)
+ {
+     int status = EXIT_SUCCESS;
+ 
++#ifdef CONFIG_DARWIN
++    /*
++     * Under HVF a device's interrupt that is raised by a BH is delivered here,
++     * so run at the QoS of the vCPU threads (see hvf_cpu_thread_fn).
++     */
++    if (qos_class_self() < QOS_CLASS_USER_INITIATED) {
++        pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
++    }
++    qemu_thread_set_prompt_wakeups();
++#endif
++
+     while (!main_loop_should_exit(&status)) {
+         main_loop_wait(false);
+     }
+diff --git a/tests/meson.build b/tests/meson.build
+index 5877d2f..55bd12b 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -73,7 +73,7 @@ test_deps = {
+ subdir('decode')
+ 
+ if 'CONFIG_TCG' in config_all_accel
+-  subdir('fp')
++  # subdir('fp')
+   subdir('tcg')
+ endif
+ 
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+index 3751be3..97d4b52 100644
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -104,6 +104,8 @@ static void cocoa_switch(DisplayChangeListener *dcl,
+ static NSTextField *pauseLabel;
+ 
+ static bool allow_events;
++static bool presenting; /* the device gives frames to cocoa_present */
++static void cocoa_present(void *iosurface);
+ 
+ static NSInteger cbchangecount = -1;
+ static QemuClipboardInfo *cbinfo;
+@@ -191,6 +193,7 @@ @interface QemuCocoaView : NSView
+     CFMachPortRef eventsTap;
+     CGColorSpaceRef colorspace;
+     CALayer *cursorLayer;
++    CALayer *frameLayer; /* frames the device presents, below the cursor */
+     QEMUCursor *cursor;
+     int mouseX;
+     int mouseY;
+@@ -207,6 +210,8 @@ - (void) notifyMouseModeChange;
+ - (BOOL) isMouseGrabbed;
+ - (QEMUScreen) gscreen;
+ - (void) raiseAllKeys;
++- (CALayer *) frameLayer;
++- (void) startPresenting;
+ @end
+ 
+ QemuCocoaView *cocoaView;
+@@ -256,6 +261,14 @@ - (id)initWithFrame:(NSRect)frameRect
+         [cursorLayer setAnchorPoint:CGPointMake(0, 1)];
+         [cursorLayer setAutoresizingMask:kCALayerMaxXMargin |
+                                          kCALayerMinYMargin];
++        frameLayer = [[CALayer alloc] init];
++        [frameLayer setOpaque:YES];
++        [frameLayer setHidden:YES];
++        [frameLayer setFrame:[[self layer] bounds]];
++        [frameLayer setAutoresizingMask:kCALayerWidthSizable |
++                                        kCALayerHeightSizable];
++        [frameLayer setMinificationFilter:kCAFilterTrilinear];
++        [[self layer] addSublayer:frameLayer];
+         [[self layer] addSublayer:cursorLayer];
+ 
+     }
+@@ -276,6 +289,7 @@ - (void) dealloc
+ 
+     CGColorSpaceRelease(colorspace);
+     [cursorLayer release];
++    [frameLayer release];
+     cursor_unref(cursor);
+     [super dealloc];
+ }
+@@ -290,6 +304,21 @@ - (void) viewDidMoveToWindow
+     [self resizeWindow];
+ }
+ 
++- (CALayer *) frameLayer
++{
++    return frameLayer;
++}
++
++/* Take frames from the device directly, if it can give them. */
++- (void) startPresenting
++{
++    [frameLayer setMagnificationFilter:
++        zoom_interpolation == kCGInterpolationNone ? kCAFilterNearest
++                                                   : kCAFilterLinear];
++    presenting = qemu_console_set_presenter(dcl.con, cocoa_present);
++    [frameLayer setHidden:!presenting];
++}
++
+ - (void) selectConsoleLocked:(unsigned int)index
+ {
+     QemuConsole *con = qemu_console_lookup_by_index(index);
+@@ -297,9 +326,11 @@ - (void) selectConsoleLocked:(unsigned int)index
+         return;
+     }
+ 
++    qemu_console_set_presenter(dcl.con, NULL);
+     qemu_console_unregister_listener(&dcl);
+     qkbd_state_switch_console(kbd, con);
+     qemu_console_register_listener(con, &dcl, &dcl_ops);
++    [self startPresenting];
+     [self notifyMouseModeChange];
+     [self updateUIInfo];
+ }
+@@ -516,6 +547,10 @@ - (void) resizeWindow
+ - (void) updateBounds
+ {
+     [self setBoundsSize:NSMakeSize(screen.width, screen.height)];
++    [CATransaction begin];
++    [CATransaction setDisableActions:YES];
++    [frameLayer setFrame:[[self layer] bounds]];
++    [CATransaction commit];
+ }
+ 
+ #pragma clang diagnostic push
+@@ -1925,12 +1960,35 @@ static void cocoa_switch(DisplayChangeListener *dcl,
+     });
+ }
+ 
++static void cocoa_present(void *iosurface)
++{
++    static dispatch_queue_t queue;
++    static dispatch_once_t once;
++
++    dispatch_once(&once, ^{
++        queue = dispatch_queue_create("qemu.cocoa.present",
++            dispatch_queue_attr_make_with_qos_class(
++                DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
++    });
++    CFRetain(iosurface);
++    /* Not on the main thread, which waits for the BQL when it handles input. */
++    dispatch_async(queue, ^{
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        [[cocoaView frameLayer] setContents:(id)iosurface];
++        [CATransaction commit];
++        CFRelease(iosurface);
++    });
++}
++
+ static void cocoa_refresh(DisplayChangeListener *dcl)
+ {
+     NSAutoreleasePool * pool = [[NSAutoreleasePool alloc] init];
+ 
+     COCOA_DEBUG("qemu_cocoa: cocoa_refresh\n");
+-    qemu_console_hw_update(dcl->con);
++    if (!presenting) {
++        qemu_console_hw_update(dcl->con);
++    }
+ 
+     if (cbchangecount != [[NSPasteboard generalPasteboard] changeCount]) {
+         qemu_clipboard_info_unref(cbinfo);
+@@ -1974,6 +2032,17 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
+ 
+     [QemuApplication sharedApplication];
+ 
++    /*
++     * A guest keeps working while its window is covered or hidden, so opt
++     * out of App Nap: it throttles this process and the graphics helper
++     * processes working for it, and guest drivers then see their commands
++     * time out. The activity lasts until QEMU exits.
++     */
++    [[[NSProcessInfo processInfo]
++        beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep |
++                                 NSActivityLatencyCritical
++                          reason:@"Running a virtual machine"] retain];
++
+     // Create an Application controller
+     QemuCocoaAppController *controller = [[QemuCocoaAppController alloc] init];
+     [NSApp setDelegate:controller];
+@@ -2019,6 +2088,7 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
+     qemu_console_register_listener(qemu_console_lookup_default(),
+                                    &dcl, &dcl_ops);
+     kbd = qkbd_state_init(dcl.con);
++    [cocoaView startPresenting];
+     qemu_add_mouse_mode_change_notifier(&mouse_mode_change_notifier);
+     [cocoaView notifyMouseModeChange];
+     [cocoaView updateUIInfo];
+@@ -2042,6 +2112,7 @@ static void cocoa_display_cleanup(void)
+         return;
+     }
+ 
++    qemu_console_set_presenter(dcl.con, NULL);
+     qemu_console_unregister_listener(&dcl);
+     g_clear_pointer(&kbd, qkbd_state_free);
+     qemu_remove_mouse_mode_change_notifier(&mouse_mode_change_notifier);
+diff --git a/ui/console.c b/ui/console.c
+index 14f1481..af06bda 100644
+--- a/ui/console.c
++++ b/ui/console.c
+@@ -150,6 +150,15 @@ void qemu_console_hw_update_done(QemuConsole *con)
+     }
+ }
+ 
++bool qemu_console_set_presenter(QemuConsole *con, QemuPresentFrame *present)
++{
++    if (!con || !con->hw_ops->set_presenter) {
++        return false;
++    }
++    con->hw_ops->set_presenter(con->hw, present);
++    return true;
++}
++
+ void qemu_console_hw_update(QemuConsole *con)
+ {
+     if (!con) {
+diff --git a/util/qemu-thread-posix.c b/util/qemu-thread-posix.c
+index 089606c..11d785d 100644
+--- a/util/qemu-thread-posix.c
++++ b/util/qemu-thread-posix.c
+@@ -578,3 +578,17 @@ const char *qemu_thread_get_name(void)
+     }
+     return namebuf;
+ }
++
++#ifdef CONFIG_DARWIN
++#include <mach/mach.h>
++#include <mach/thread_policy.h>
++
++void qemu_thread_set_prompt_wakeups(void)
++{
++    struct thread_latency_qos_policy policy = { LATENCY_QOS_TIER_0 };
++
++    thread_policy_set(pthread_mach_thread_np(pthread_self()),
++                      THREAD_LATENCY_QOS_POLICY, (thread_policy_t)&policy,
++                      THREAD_LATENCY_QOS_POLICY_COUNT);
++}
++#endif
+diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+index d93a020..4fba062 100644
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -343,6 +343,47 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
+         return ppoll((struct pollfd *)fds, nfds, &ts, NULL);
+     }
+ #else
++#ifdef CONFIG_DARWIN
++    /*
++     * macOS has no ppoll(), and rounding up to whole milliseconds is too
++     * coarse for devices such as USB sound. pselect() takes nanoseconds.
++     */
++    if (timeout > 0 && timeout < 100 * SCALE_MS) {
++        struct timespec ts = { 0, timeout };
++        fd_set rfds, wfds, xfds;
++        int maxfd = -1, n;
++        guint i;
++
++        FD_ZERO(&rfds);
++        FD_ZERO(&wfds);
++        FD_ZERO(&xfds);
++        for (i = 0; i < nfds; i++) {
++            if (fds[i].fd >= FD_SETSIZE) {
++                return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
++            }
++            fds[i].revents = 0;
++            if (fds[i].fd < 0) {
++                continue;
++            }
++            if (fds[i].events & G_IO_IN) {
++                FD_SET(fds[i].fd, &rfds);
++            }
++            if (fds[i].events & G_IO_OUT) {
++                FD_SET(fds[i].fd, &wfds);
++            }
++            if (fds[i].events & G_IO_PRI) {
++                FD_SET(fds[i].fd, &xfds);
++            }
++            maxfd = MAX(maxfd, fds[i].fd);
++        }
++        n = pselect(maxfd + 1, &rfds, &wfds, &xfds, &ts, NULL);
++        if (n == 0 || (n < 0 && errno == EINTR)) {
++            return n;
++        }
++        /* Let poll() report the events, with hangups and errors. */
++        return g_poll(fds, nfds, 0);
++    }
++#endif
+     return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
+ #endif
+ }

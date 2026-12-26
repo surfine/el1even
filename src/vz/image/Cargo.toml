@@ -1,0 +1,12 @@
+[package]
+name = "bigsur-vz-image"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ambrosia = { git = "https://github.com/steelbrain/ambrosia.git", tag = "v0.1.5" }
+
+[profile.release]
+strip = true
+panic = "abort"

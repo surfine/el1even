@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Run macOS 11 Big Sur in a window on an Apple silicon Mac.
+
+  bigsur create    download macOS from Apple and set up the virtual Mac
+  bigsur start     start it (after "create" it starts by itself)
+  bigsur update    give it the newest kernel and graphics driver, after an update of bigsur
+  bigsur delete    remove it
+
+"bigsur create --help" shows the options.
+"""
+import argparse
+import getpass
+import json
+import os
+import pathlib
+import platform
+import plistlib
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+ROOT = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "lib"))
+import account      # noqa: E402
+import bootpolicy   # noqa: E402
+import devicetree   # noqa: E402
+import firmware     # noqa: E402
+import gpudriver    # noqa: E402
+import kernelcache  # noqa: E402
+import mkdisk       # noqa: E402
+import ota          # noqa: E402
+import restore      # noqa: E402
+
+HOME = pathlib.Path.home() / "Library/Application Support/bigsur/vm"
+APP = pathlib.Path.home() / "Applications/Big Sur.app"
+BOOT_ARGS = "-nobsdmgroot -arm64e_preview_abi tlto_us=1000000"
+GB = 1000 ** 3
+
+
+def say(text):
+    print(f"\033[1m==>\033[0m {text}", flush=True)
+
+
+def sysctl(name):
+    out = subprocess.run(["sysctl", "-n", name], capture_output=True, text=True).stdout.strip()
+    return int(out) if out.isdigit() else 0
+
+
+def check_mac():
+    if platform.system() != "Darwin" or not sysctl("hw.optional.arm64"):
+        sys.exit("bigsur needs a Mac with Apple silicon.")
+    if not sysctl("kern.hv_support"):
+        sys.exit("this Mac cannot run virtual machines (kern.hv_support is 0).")
+
+
+def busy(vm):
+    """The virtual Mac's process number while it runs."""
+    try:
+        pid = int((vm / "pid").read_text())
+        name = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True).stdout
+        return pid if name.strip().rsplit("/", 1)[-1] in ("qemu-system-aarch64", "bigsur-vz") else None
+    except (OSError, ValueError):
+        return None
+
+
+def qemu(vm, settings, boot_args, display):
+    config = vm / "firmware.cpio"
+    config.write_bytes(firmware.config(boot_args))
+    # In QEMU's options a comma inside a value is written twice.
+    path = lambda name: str(vm / name).replace(",", ",,")
+    drive = lambda name, rest: ["-drive", f"file={path(name)},format=raw,file.locking=off,{rest}"]
+    # Memory that this Mac hands over at the first touch makes the virtual Mac five times slower at
+    # that moment, so take it all at the start if there is enough.
+    early = "on" if sysctl("hw.memsize") >= 16 << 30 else "off"
+    return [str(ROOT / "bin/qemu-system-aarch64"), "-name", "macOS Big Sur",
+            "-accel", "hvf,kernel-irqchip=on", "-M", f"vmapple,uuid={bootpolicy.ECID:#x},tablet=usb-tablet,memory-backend=ram",
+            "-object", f"memory-backend-ram,id=ram,size={settings['memory']}M,prealloc={early}",
+            "-m", f"{settings['memory']}M", "-smp", str(settings["cpus"]), "-bios", str(ROOT / "share/ambrosia.bin"),
+            *drive("nvram", "if=pflash"), *drive("disk.img", "if=pflash"),
+            *drive("nvram", "if=none,id=aux"), *drive("disk.img", "if=none,id=root"),
+            "-device", "vmapple-virtio-blk-pci,variant=aux,drive=aux",
+            "-device", "vmapple-virtio-blk-pci,variant=root,drive=root",
+            "-device", f"loader,file={path('firmware.cpio')},addr=0x120000000,force-raw=on",
+            # Without the control queue, the guest cannot join a multicast group. If one is
+            # wanted before the interface is up, macOS gives up on the interface.
+            "-netdev", "user,id=n0,ipv6=off",
+            "-device", "virtio-net-pci,netdev=n0,romfile=,ctrl_vq=on,ctrl_rx=on",
+            "-audiodev", "coreaudio,id=sound", "-device", "usb-audio,audiodev=sound,buffer=24576",
+            "-display", display, "-serial", f"file:{path('console.log')}", "-monitor", "none"]
+
+
+def vz(vm, settings, boot_args):
+    """The same virtual Mac on Apple's Virtualization.framework, see src/vz/main.m."""
+    (vm / "firmware.cpio").write_bytes(firmware.config(boot_args))
+    image, memory, cpus = vm / "vz.img", str(settings["memory"]), str(settings["cpus"])
+    done = subprocess.run([ROOT / "bin/bigsur-vz-image", vm / "disk.img", vm / "nvram", vm / "firmware.cpio",
+                           memory, cpus, str(bootpolicy.ECID), image], capture_output=True, text=True)
+    if done.returncode:
+        sys.exit("the virtual Mac did not start: " + (done.stderr.strip().splitlines() or ["no message"])[-1])
+    return [str(ROOT / "bin/bigsur-vz"), "-image", str(image), "-disk", str(vm / "disk.img"), "-aux", str(vm / "nvram"),
+            "-memory", memory, "-cpus", cpus, "-console", str(vm / "console.log")]
+
+
+def ask(question, default):
+    return input(f"{question} [{default}]: ").strip() or default
+
+
+def new_account(args):
+    host = getpass.getuser().lower()
+    if args.user:
+        name = args.user
+    else:
+        name = ask("Account name", host if account.valid_name(host) else "mac")
+    while not account.valid_name(name):
+        if args.user:
+            sys.exit("the account name needs lowercase letters, digits, - or _, and must start with a letter.")
+        name = ask("Use lowercase letters and digits. Account name", "mac")
+    if args.password_stdin:
+        return name, sys.stdin.readline().rstrip("\n")
+    while True:
+        password = getpass.getpass("Password for the virtual Mac: ")
+        if password and password == getpass.getpass("Again: "):
+            return name, password
+        print("The passwords are empty or different.")
+
+
+def link_kernel(system, out):
+    with tempfile.TemporaryDirectory() as work:
+        kernelcache.link(ROOT / "share/kernel", (ROOT / "share/kexts.txt").read_text().split(),
+                         system, pathlib.Path(work), out)
+
+
+def make_app(vm):
+    """A small app that runs "bigsur start", so nobody needs the Terminal again."""
+    if vm != HOME:
+        return
+    shutil.rmtree(APP, ignore_errors=True)
+    (APP / "Contents/MacOS").mkdir(parents=True)
+    (APP / "Contents/Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleExecutable": "start", "CFBundleIdentifier": "org.el1even.start", "CFBundleName": "Big Sur",
+        "CFBundlePackageType": "APPL", "CFBundleShortVersionString": "1.0", "LSUIElement": True}))
+    script = APP / "Contents/MacOS/start"
+    script.write_text(f"""#!/bin/sh
+message=$({shlex.quote(str(ROOT / "bigsur"))} start 2>&1) ||
+    exec osascript -e 'on run argv' -e 'display alert "Big Sur did not start" message (item 1 of argv)' \\
+        -e 'end run' "$message"
+""")
+    script.chmod(0o755)
+
+
+def progress(done, total):
+    if sys.stderr.isatty():
+        print(f"\r    {100 * done // total} %", end="\n" if done == total else "", file=sys.stderr, flush=True)
+
+
+def get_macos(installer, folder):
+    """Fill `folder` with system.dmg, two trust caches and a device tree."""
+    if all((folder / f).exists() for f in ("system.dmg", *ota.TRUST_CACHES, "devicetree.im4p")):
+        return
+    source = restore.Archive(installer or restore.MACOS)
+    for local, inside in ota.TRUST_CACHES.items():
+        source.fetch(inside, folder / local)
+    restore.Archive(restore.MACHINE).fetch(restore.DEVICE_TREE, folder / "devicetree.im4p")
+    if (folder / "system.dmg").exists():
+        return
+    inside = ota.files(source.zip.namelist())
+    total, done = source.size(inside), 0
+    say(f"Getting macOS 11.7.11 from {'the installer' if installer else 'Apple'} ({total / GB:.1f} GB)")
+    for name in inside:
+        source.fetch(name, folder / name.rsplit("/", 1)[1])
+        done += source.size([name])
+        progress(done, total)
+    say("Unpacking macOS (a few minutes)")
+    part = folder / "unfinished.dmg"       # hdiutil goes by the name
+    part.unlink(missing_ok=True)
+    ota.build(folder, part, progress)
+    os.replace(part, folder / "system.dmg")
+    for name in inside:
+        (folder / name.rsplit("/", 1)[1]).unlink()
+
+
+def create(args):
+    check_mac()
+    vm = args.dir
+    if (vm / "settings.json").exists():
+        sys.exit(f"there is a virtual Mac in {vm} already. Start it with: bigsur start")
+    cores = sysctl("hw.perflevel0.logicalcpu") or sysctl("hw.logicalcpu")
+    ram = sysctl("hw.memsize") >> 20
+    settings = {"cpus": args.cpus or max(2, min(cores, 8)),
+                "memory": args.memory * 1024 if args.memory else max(4096, min(ram // 3, 8192))}
+    if not 40 <= args.size <= 2000:
+        sys.exit("--size must be between 40 and 2000 GB.")
+    if args.memory is not None and not 4 <= args.memory <= 16:
+        sys.exit("--memory must be between 4 and 16 GB.")
+    vm.mkdir(parents=True, exist_ok=True)
+    download = vm / "download"
+    download.mkdir(exist_ok=True)
+
+    have = sum(f.stat().st_size for f in download.iterdir())
+    need = (50 * GB if have < 11 * GB else 38 * GB)
+    if shutil.disk_usage(vm).free < need:
+        sys.exit(f"{vm} needs {need // GB} GB of free space. Choose another disk with --dir.")
+    name, password = new_account(args)
+    get_macos(args.installer, download)
+
+    with tempfile.TemporaryDirectory(dir=vm) as tmp:
+        tmp = pathlib.Path(tmp)
+        boot, data = tmp / "boot", tmp / "data"
+        boot.mkdir()
+        say("Linking the kernel")
+        with mkdisk.Attached(download / "system.dmg", "-readonly") as image:
+            if len(image.volumes) != 1:
+                sys.exit("the system image must hold exactly one volume.")
+            with mkdisk.mounted(image.volumes[0], "rdonly") as system:
+                link_kernel(system, boot / "kernelcache")
+        for f in ("trustcache", "base-trustcache"):
+            shutil.copy(download / f, boot / f)
+        (boot / "devicetree").write_bytes(devicetree.adapt((download / "devicetree.im4p").read_bytes(), 220))
+        for f in ("root-hash", "base-root-hash"):
+            (boot / f).write_bytes(bootpolicy.no_root_hash())
+        account.write(data, name, args.full_name or name, password)
+
+        say("Building the disk")
+        disk = tmp / "disk.img"
+        mkdisk.build(download / "system.dmg", boot, disk, args.size, data)
+        gpudriver.install(disk)
+        firmware.write_nvram(vm / "nvram")
+        os.replace(disk, vm / "disk.img")
+
+    say("Setting up macOS (about a minute)")
+    log = vm / "console.log"
+    log.unlink(missing_ok=True)
+    try:
+        subprocess.run(qemu(vm, settings, f"serial=3 -v -vmsetup {BOOT_ARGS}", "none") + ["-no-reboot"],
+                       timeout=600, stdin=subprocess.DEVNULL, capture_output=True)
+    except subprocess.TimeoutExpired:
+        pass
+    text = log.read_bytes().replace(b"\0", b"").decode(errors="replace") if log.exists() else ""
+    result = [line for line in text.splitlines() if line.startswith("vmsetup: ")]
+    if result != ["vmsetup: done"]:
+        sys.exit(f"the setup did not finish: {result[-1] if result else 'macOS did not start'}\n"
+                 f"The log is in {log}. Run the same command to try again; it does not download again.")
+    (vm / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
+    if not args.keep_download:
+        shutil.rmtree(download)
+    make_app(vm)
+    say(f"Ready. The account is \"{name}\".")
+    if not args.no_start:
+        start(args)
+
+
+def start(args):
+    check_mac()
+    vm = args.dir
+    if not (vm / "settings.json").exists():
+        sys.exit("there is no virtual Mac yet. Make one with: bigsur create")
+    if busy(vm):
+        sys.exit("it is running already.")
+    settings = json.loads((vm / "settings.json").read_text())
+    boot_args = f"serial=3 -v {BOOT_ARGS}" if args.verbose else BOOT_ARGS
+    command = vz(vm, settings, boot_args) if args.vz else qemu(vm, settings, boot_args, "cocoa")
+    log_file = vm / ("vz.log" if args.vz else "qemu.log")
+    with open(log_file, "wb") as log:
+        p = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                             stdout=log, stderr=log, start_new_session=True)
+    (vm / "pid").write_text(str(p.pid))
+    time.sleep(2)
+    if p.poll() is not None:
+        sys.exit("the virtual Mac did not start:\n" + log_file.read_text(errors="replace")[-2000:])
+    say("Started. Big Sur appears in its own window. To stop it, choose Shut Down from its Apple menu.")
+    if vm == HOME and APP.exists():
+        say(f"Next time, open {APP.name} in your Applications folder ({APP.parent}).")
+
+
+def update(args):
+    vm = args.dir
+    if not (vm / "settings.json").exists():
+        sys.exit("there is no virtual Mac yet. Make one with: bigsur create")
+    if busy(vm):
+        sys.exit("shut the virtual Mac down first.")
+    say("Linking the kernel")
+    mkdisk.replace_kernel(vm / "disk.img", link_kernel)
+    say("Correcting the graphics driver")
+    gpudriver.install(vm / "disk.img")
+    mkdisk.add_hardware_volume(vm / "disk.img")
+    make_app(vm)
+    say("Done.")
+
+
+def delete(args):
+    vm = args.dir
+    if not (vm / "disk.img").exists() and not (vm / "download").exists():
+        sys.exit("there is nothing to delete.")
+    if busy(vm):
+        sys.exit("shut the virtual Mac down first.")
+    if input(f"Delete the virtual Mac in {vm} and all its files for good? Type yes: ").strip() != "yes":
+        sys.exit("nothing was deleted.")
+    for f in ("disk.img", "nvram", "firmware.cpio", "console.log", "qemu.log", "vz.img", "vz.log", "pid", "settings.json"):
+        (vm / f).unlink(missing_ok=True)
+    shutil.rmtree(vm / "download", ignore_errors=True)
+    if vm == HOME:
+        shutil.rmtree(APP, ignore_errors=True)
+    say("Deleted.")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="bigsur", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="command", metavar="create | start | update | delete", required=True)
+    for f in (create, start, update, delete):
+        p = sub.add_parser(f.__name__)
+        p.set_defaults(run=f)
+        p.add_argument("--dir", type=lambda s: pathlib.Path(s).expanduser().resolve(), default=HOME,
+                       help=f"folder of the virtual Mac (default: {HOME})")
+        if f in (create, start):
+            p.add_argument("--verbose", action="store_true", help="show macOS's start messages in console.log")
+        if f is start:
+            p.add_argument("--vz", action="store_true",
+                           help="run it on Apple's Virtualization.framework this time instead of on QEMU (experimental)")
+        if f is create:
+            p.set_defaults(vz=False)
+            p.add_argument("--size", type=int, default=64, help="disk size in GB; the file grows as it fills (default: 64)")
+            p.add_argument("--memory", type=int, help="memory in GB, 4 to 16 (default: a third of this Mac's, at most 8)")
+            p.add_argument("--cpus", type=int, help="processor cores (default: this Mac's fast cores)")
+            p.add_argument("--user", help="account name")
+            p.add_argument("--full-name", help="name shown at login")
+            p.add_argument("--password-stdin", action="store_true", help="read the password from standard input")
+            p.add_argument("--installer", help="use this InstallAssistant.pkg of macOS 11.7.11 instead of downloading it")
+            p.add_argument("--keep-download", action="store_true", help="keep Apple's files after the setup")
+            p.add_argument("--no-start", action="store_true", help="do not start the virtual Mac")
+    args = ap.parse_args()
+    try:
+        args.run(args)
+    except KeyboardInterrupt:
+        sys.exit("\nstopped.")
+    except (OSError, zipfile.BadZipFile) as e:
+        sys.exit(f"bigsur: {e}")
+
+
+if __name__ == "__main__":
+    main()

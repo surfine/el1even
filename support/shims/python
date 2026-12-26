@@ -1,0 +1,3 @@
+#!/bin/sh
+# XNU only uses python 2 to byte-compile its debugger scripts, which we do not ship.
+exit 0
