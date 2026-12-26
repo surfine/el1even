@@ -1,22 +1,32 @@
 # EL1EVEN
 
-Run macOS 11 Big Sur in a virtual machine on an Apple silicon Mac, set up with one command.
+Run macOS 11 Big Sur in a virtual machine on an Apple silicon Mac. Apple's own virtualization goes
+back to macOS 12. This one goes to eleven.
+
+[![A golden robot opens a very large picture of penguins on Big Sur, decides that it is a little crowded, and adds one more penguin](docs/penguins.webp)](https://www.bilibili.com/video/BV1T1SLzaELX/)
+
+**[Watch the full film on Bilibili](https://www.bilibili.com/video/BV1T1SLzaELX/)** (4.5 minutes). We
+remade the Mac demo of WWDC20 inside a virtual machine. The Mac screens are real recordings. The
+robots and the penguins are computer graphics, and the voices are synthetic. No penguin was asked
+to keep its distance.
+
+The film runs a Big Sur beta from 2020, with Rosetta and some changes that are not in this release.
+What you install here is the grown-up version: 11.7.11, the last Big Sur, without Rosetta. It uses the graphics chip of your Mac through Metal,
+and has network, sound and a Retina display. One command sets it up, and the files of macOS come
+straight from Apple.
 
 ![Big Sur 11.7.11 in EL1EVEN, with the About This Mac window open](docs/big-sur.jpg)
 
-On Apple silicon, Apple's own virtualization runs macOS 12 and later. EL1EVEN runs 11.7.11, the
-last version of Big Sur. It uses the graphics chip of your Mac through Metal, and has network,
-sound and a Retina display. The files of macOS come straight from Apple.
-
-Say "eleven". EL1 is the level of an ARM processor at which the kernel of a guest runs.
+Say "eleven". EL1 is the level of an ARM processor at which the kernel of a guest runs. We were
+very pleased with ourselves when we noticed.
 
 ## Install
 
 You need:
 
-- a Mac with Apple silicon and macOS 27 or later. So far we have tested it only on an M5 MacBook
-  Air with macOS 27.2
-- 50 GB of free space
+- a Mac with Apple silicon and macOS 27 or later. So far our test lab is one M5 MacBook Air with
+  macOS 27.2. It has no fan, but it has us
+- 50 GB of free space. Nostalgia is heavy
 - Apple's command line tools (the installer offers them if they are missing)
 
 Open Terminal and paste this line:
@@ -27,7 +37,8 @@ curl -fsSL https://github.com/surfine/el1even/releases/latest/download/install.s
 
 The installer asks for an account name and a password for the virtual Mac. Then it downloads
 macOS from Apple (9.3 GB), builds the disk and starts Big Sur. It does not need an administrator
-password. If the download stops, run the same line again. It continues where it stopped.
+password. If the download stops, run the same line again. It continues where it stopped, and
+nobody will mention it.
 
 ## Use
 
@@ -71,15 +82,20 @@ virtual Mac down first. If you made it with an older version of el1even, run `bi
 before you use `--vz`.
 
 If you close the window, `bigsur` asks before it stops the virtual Mac. This is like holding the
-power button of a real Mac.
+power button of a real Mac, with the same effect on the document you did not save.
 
 ## What does not work
 
-- Programs for Intel Macs do not run. Rosetta is not part of the installation.
-- There is no microphone, camera, Bluetooth or Wi-Fi. The network looks like a cable.
+We would rather you read it here than find out at midnight.
+
+- Programs for Intel Macs do not run. Rosetta is not part of the installation. Yes, we know what
+  the film shows.
+- There is no microphone, camera, Bluetooth or Wi-Fi. The network looks like a cable. On the
+  bright side, nobody can see you in a video call.
 - You cannot copy and paste between the two Macs, or share folders. Use the network.
 - You cannot save the state of a running virtual Mac. Shut it down as you would a real one.
-- Software Update inside the virtual Mac cannot install a new macOS.
+- Software Update inside the virtual Mac cannot install a new macOS. If you want a new macOS, you
+  are already sitting in front of one.
 - If the graphics process of your own Mac crashes, the virtual Mac can stop responding. Close
   its window and start it again.
 
@@ -88,7 +104,7 @@ power button of a real Mac.
 **The setup did not finish.** Run the same command again. It does not download macOS again.
 The message names a log file.
 
-**The window stays black for more than a minute.** Close it. Run `bigsur start --verbose`,
+**The window stays black for more than a minute.** That is not dark mode. Close it. Run `bigsur start --verbose`,
 wait a minute, and look at `console.log` in `~/Library/Application Support/bigsur/vm`.
 
 **To report a problem,** open an [issue](https://github.com/surfine/el1even/issues). Say which Mac
@@ -97,7 +113,8 @@ and which macOS you have, and whether you used `--vz`. Add `console.log`, and `q
 
 ## How it works
 
-`bigsur create` builds the disk itself, so there is no restore step and no installer to click through:
+`bigsur create` builds the disk itself, so there is no restore step, no installer to click
+through, and no "about 1 minute remaining" for half an hour:
 
 1. It gets the files of macOS 11.7.11 out of Apple's installer and builds the system volume from
    them. Apple has no restore file for this version. The download is only the part that a virtual
@@ -121,7 +138,8 @@ chip. System Integrity Protection stays on. Four things differ from a normal Mac
 With `--vz`, [a small program](src/vz/main.m) takes the place of QEMU. Virtualization.framework
 starts macOS guests only from version 12, so this program uses the part of it that starts Linux.
 [A second program](src/vz/image/src/main.rs) does the work of the firmware beforehand and gives
-the framework a memory image that looks like a Linux kernel. That part of the framework has no
+the framework a memory image that looks like a Linux kernel. In short, Big Sur walks in with a
+penguin costume on, and nobody at the door asks. That part of the framework has no
 graphics chip for Macs. The changed kernel therefore passes what the graphics driver asks for to
 the first program, which hands it to Apple's ParavirtualizedGraphics.
 
@@ -138,6 +156,8 @@ brew install ninja pkgconf glib pixman libslirp dtc nettle
 `./build.sh package` makes the files of a release in `dist/`.
 
 ## Credits
+
+We stand on the shoulders of people who did the hard parts:
 
 - [steelbrain](https://github.com/steelbrain) made macOS start on QEMU's `vmapple` machine and
   wrote the [Ambrosia](https://github.com/steelbrain/ambrosia) firmware. `--vz` uses it too.
