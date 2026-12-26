@@ -142,18 +142,18 @@ def drivers():
     return (ROOT / "share/kexts.txt").read_text().split()
 
 
-def link_kernel(system, out, kernel="kernel"):
+def link_kernel(system, out):
     with tempfile.TemporaryDirectory() as work:
-        kernelcache.link(ROOT / "share" / kernel, drivers(), system, pathlib.Path(work), out)
+        kernelcache.link(ROOT / "share/kernel", drivers(), system, pathlib.Path(work), out)
 
 
-def link_from(image, out, kernel="kernel"):
+def link_from(image, out):
     """The same with the drivers in an image."""
     with mkdisk.Attached(image, "-readonly") as a:
         if len(a.volumes) != 1:
             sys.exit(f"{image} must hold exactly one volume.")
         with mkdisk.mounted(a.volumes[0], "rdonly") as system:
-            link_kernel(system, out, kernel)
+            link_kernel(system, out)
 
 
 def app_of(vm):
@@ -225,6 +225,22 @@ def get_dtk(source, installer, vm, folder):
         dtk.get_drivers(installer or restore.MACOS, drivers(), folder, vm / "drivers.dmg", progress)
 
 
+def set_up(vm, settings):
+    """Start macOS once to let the script on its disk run (see guest/). Stops the program if that fails."""
+    log = vm / "console.log"
+    log.unlink(missing_ok=True)
+    try:
+        subprocess.run(qemu(vm, settings, f"serial=3 -v -vmsetup {boot_args(settings)}", "none") + ["-no-reboot"],
+                       timeout=600, stdin=subprocess.DEVNULL, capture_output=True)
+    except subprocess.TimeoutExpired:
+        pass
+    text = log.read_bytes().replace(b"\0", b"").decode(errors="replace") if log.exists() else ""
+    result = [line for line in text.splitlines() if line.startswith("vmsetup: ")]
+    if result != ["vmsetup: done"]:
+        sys.exit(f"the setup did not finish: {result[-1] if result else 'macOS did not start'}\n"
+                 f"The log is in {log}. Run the same command to try again; it does not download again.")
+
+
 def create(args):
     check_mac()
     vm = args.dir
@@ -270,7 +286,7 @@ def create(args):
         say("Linking the kernel")
         tree = devicetree.adapt((download / "devicetree.im4p").read_bytes(), 220)
         if source:
-            link_from(vm / "drivers.dmg", boot / "kernelcache", "kernel-dtk")
+            link_from(vm / "drivers.dmg", boot / "kernelcache")
             tree = dtk.identity(tree, settings["cpus"])
         else:
             link_from(download / "system.dmg", boot / "kernelcache")
@@ -292,18 +308,7 @@ def create(args):
         os.replace(disk, vm / "disk.img")
 
     say("Setting up macOS (about a minute)")
-    log = vm / "console.log"
-    log.unlink(missing_ok=True)
-    try:
-        subprocess.run(qemu(vm, settings, f"serial=3 -v -vmsetup {boot_args(settings)}", "none") + ["-no-reboot"],
-                       timeout=600, stdin=subprocess.DEVNULL, capture_output=True)
-    except subprocess.TimeoutExpired:
-        pass
-    text = log.read_bytes().replace(b"\0", b"").decode(errors="replace") if log.exists() else ""
-    result = [line for line in text.splitlines() if line.startswith("vmsetup: ")]
-    if result != ["vmsetup: done"]:
-        sys.exit(f"the setup did not finish: {result[-1] if result else 'macOS did not start'}\n"
-                 f"The log is in {log}. Run the same command to try again; it does not download again.")
+    set_up(vm, settings)
     (vm / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
     if not args.keep_download:
         shutil.rmtree(download)
@@ -345,10 +350,11 @@ def update(args):
         sys.exit("there is no virtual Mac yet. Make one with: bigsur create")
     if busy(vm):
         sys.exit("shut the virtual Mac down first.")
-    build = json.loads((vm / "settings.json").read_text()).get("dtk")
+    settings = json.loads((vm / "settings.json").read_text())
+    build = settings.get("dtk")
     say("Linking the kernel")
     if build:
-        mkdisk.replace_kernel(vm / "disk.img", lambda _, out: link_from(vm / "drivers.dmg", out, "kernel-dtk"))
+        mkdisk.replace_kernel(vm / "disk.img", lambda _, out: link_from(vm / "drivers.dmg", out))
         say("Correcting the graphics driver")
         dtk.install(vm / "disk.img", vm / "drivers.dmg", build)
     else:
@@ -356,6 +362,9 @@ def update(args):
         say("Correcting the graphics driver")
         gpudriver.install(vm / "disk.img")
     mkdisk.add_hardware_volume(vm / "disk.img")
+    say("Preparing macOS for Rosetta")
+    mkdisk.add_script(vm / "disk.img", "update.sh")
+    set_up(vm, settings)
     make_app(vm)
     say("Done.")
 

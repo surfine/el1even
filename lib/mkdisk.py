@@ -207,6 +207,14 @@ def add_hardware_volume(disk):
     apfssb.edit(disk, [("role", "Hardware", ROLES["Hardware"])])
 
 
+def add_script(disk, name):
+    """Let the next start with the boot-arg -vmsetup run guest/`name`."""
+    volumes = apfssb.edit(disk)
+    with Attached(disk) as d, mounted(f"{d.containers[1]}s{volumes['Preboot'][1]}") as m:
+        (m / "VMSetup").mkdir(exist_ok=True)
+        shutil.copyfile(ROOT / "guest" / name, m / "VMSetup/setup.sh")
+
+
 def replace_kernel(disk, make):
     """Give an existing virtual Mac a new kernel: make(system folder, new file) writes it."""
     volumes = apfssb.edit(disk)

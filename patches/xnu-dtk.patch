@@ -598,10 +598,31 @@ index 65c6d02..2a7e726 100644
  			if (cur_sp <= p->user_stack &&
  			    cur_sp > (p->user_stack - round_page_64(rlim.rlim_cur))) {
 diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
-index 20e3ac2..e899798 100644
+index 20e3ac2..7acd9fb 100644
 --- a/bsd/kern/kern_sysctl.c
 +++ b/bsd/kern/kern_sysctl.c
-@@ -3733,6 +3733,63 @@ sysctl_sysctl_native(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
+@@ -2597,6 +2597,20 @@ sysctl_bootuuid
+ 		goto out;
+ 	}
+ 
++#if CONFIG_X86_64_COMPAT
++	/*
++	 * This is the UUID of the volume group, and also that of the data volume. The tool of macOS 11.2 that mounts
++	 * the volumes takes the first volume that fits, which sometimes is the data volume, and the Mac restarts.
++	 * Without an answer, the tool asks for the device of "/".
++	 */
++	proc_t p = current_proc();
++	int old_system = 0;
++	if (PE_parse_boot_argn("old_system", &old_system, sizeof(old_system)) && old_system == 1 &&
++	    strncmp(p->p_comm, "apfs_boot_util", sizeof(p->p_comm)) == 0) {
++		return ENOENT;
++	}
++#endif /* CONFIG_X86_64_COMPAT */
++
+ 	const char *uuid_string = IOGetBootUUID();
+ 	if (uuid_string) {
+ 		uuid_t boot_uuid;
+@@ -3733,6 +3747,63 @@ sysctl_sysctl_native(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
  }
  SYSCTL_PROC(_sysctl, OID_AUTO, proc_native, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_sysctl_native, "I", "proc_native");
  
@@ -713,7 +734,7 @@ index a2aaaef..231a934 100644
  }
  
 diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
-index e4b3aaf..eecef69 100644
+index e4b3aaf..6689d7e 100644
 --- a/bsd/kern/mach_loader.c
 +++ b/bsd/kern/mach_loader.c
 @@ -65,6 +65,9 @@
@@ -747,7 +768,7 @@ index e4b3aaf..eecef69 100644
  	pmap_flags |= (imgp->ip_flags & IMGPF_NOJOP) ? PMAP_CREATE_DISABLE_JOP : 0;
  #endif /* defined(HAS_APPLE_PAC) */
 +#if CONFIG_X86_64_COMPAT
-+	pmap_flags |= (imgp->ip_flags & IMGPF_ROSETTA) ? PMAP_CREATE_X86_64 : 0;
++	pmap_flags |= (imgp->ip_flags & IMGPF_ROSETTA) ? X86_64_PMAP_FLAGS : 0;
 +#endif /* CONFIG_X86_64_COMPAT */
  	pmap_flags |= result->is_64bit_addr ? PMAP_CREATE_64BIT : 0;
  
@@ -1011,13 +1032,22 @@ index e4b3aaf..eecef69 100644
  	}
  
  	struct vnode_attr *va;
-@@ -3087,6 +3261,120 @@ novp_out:
+@@ -3087,6 +3261,129 @@ novp_out:
  	return ret;
  }
  
 +#if CONFIG_X86_64_COMPAT
-+/* what the kernel of the Developer Transition Kit loads */
-+static const char *cambria_runtime_path = "/Library/Apple/usr/libexec/oah/runtime_t8027";
++/* The Developer Transition Kit has one of its own. Both are there only after the installation of Rosetta. */
++static const char *
++cambria_runtime_path(void)
++{
++#if defined(VMAPPLE)
++	if (cpuid_is_a12z()) {
++		return "/Library/Apple/usr/libexec/oah/runtime_t8027";
++	}
++#endif
++	return "/Library/Apple/usr/libexec/oah/runtime";
++}
 +
 +boolean_t
 +is_cambria_runtime_present(void)
@@ -1028,7 +1058,7 @@ index e4b3aaf..eecef69 100644
 +
 +	ndp = kheap_alloc(KHEAP_TEMP, sizeof(*ndp), Z_WAITOK);
 +	NDINIT(ndp, LOOKUP, OP_LOOKUP, FOLLOW, UIO_SYSSPACE,
-+	    CAST_USER_ADDR_T(cambria_runtime_path), ctx);
++	    CAST_USER_ADDR_T(cambria_runtime_path()), ctx);
 +	error = namei(ndp);
 +	if (error == 0) {
 +		vnode_put(ndp->ni_vp);
@@ -1068,7 +1098,7 @@ index e4b3aaf..eecef69 100644
 +	myresult = &cambria_data->__myresult;
 +	macho_data = &cambria_data->__macho_data;
 +
-+	ret = get_macho_vnode(cambria_runtime_path, CPU_TYPE_ARM64, header,
++	ret = get_macho_vnode(cambria_runtime_path(), CPU_TYPE_ARM64, header,
 +	    &file_offset, &macho_size, macho_data, &vp, imgp);
 +	if (ret) {
 +		goto novp_out;
@@ -1169,7 +1199,7 @@ index accfd3f..ddcf6b4 100644
  	if ((p->p_flag & P_DELAYIDLESLEEP) == P_DELAYIDLESLEEP) {
  		pbsd_shortp->pbsi_flags |= PROC_FLAG_DELAYIDLESLEEP;
 diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
-index d061307..82cba52 100644
+index d061307..b41d3b3 100644
 --- a/bsd/kern/ubc_subr.c
 +++ b/bsd/kern/ubc_subr.c
 @@ -44,6 +44,7 @@
@@ -1221,6 +1251,23 @@ index d061307..82cba52 100644
  	blob->csb_flags = cs_flags;
  	blob->csb_signer_type = signer_type;
  
+@@ -3911,6 +3945,16 @@ ubc_cs_blob_add_supplement(
+ 	error = mac_vnode_check_supplemental_signature(vp, blob, orig_vp, orig_blob, &signer_type);
+ 	blob->csb_signer_type = signer_type;
+ 
++#if CONFIG_X86_64_COMPAT
++	/*
++	 * The hash of a program that is in the trust cache must have the hash of its translation there too. The
++	 * driver of the graphics chip that el1even changes cannot have that, because the Mac translates it later.
++	 * It is the only such program without a certificate. Only oahd can write translations.
++	 */
++	if (error && orig_blob->csb_platform_binary && (orig_blob->csb_flags & CS_ADHOC)) {
++		error = 0;
++	}
++#endif /* CONFIG_X86_64_COMPAT */
+ 
+ 	if (error) {
+ 		if (cs_debug) {
 diff --git a/bsd/sys/imgact.h b/bsd/sys/imgact.h
 index 30cabc1..78ef2ac 100644
 --- a/bsd/sys/imgact.h
@@ -1455,7 +1502,7 @@ index 009375b..428a425 100644
  
  		if (!taskCanManageAllKCs && !taskOnlyManagesBootKC) {
 diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
-index 83e4e94..f3909a7 100644
+index 83e4e94..9f508db 100644
 --- a/osfmk/arm/commpage/commpage.c
 +++ b/osfmk/arm/commpage/commpage.c
 @@ -50,6 +50,9 @@
@@ -1520,8 +1567,8 @@ index 83e4e94..f3909a7 100644
 +	page->memory_size = machine_info.max_mem;
 +	page->cpufamily = CPUFAMILY_INTEL_WESTMERE;
 +	page->cp_kernel_page_shift = (uint8_t)page_shift;
-+	page->cp_user_page_shift = (uint8_t)SIXTEENK_PAGE_SHIFT;
-+	page->cp_user_page_shift_beta = (uint8_t)SIXTEENK_PAGE_SHIFT;
++	page->cp_user_page_shift = (uint8_t)X86_64_PAGE_SHIFT;
++	page->cp_user_page_shift_beta = (uint8_t)X86_64_PAGE_SHIFT;
 +	page->time_data.nt_scale = 0x80000000;
 +	page->time_data.nt_shift = 1;
 +	page->time_data.nt_ns_base = 0;
@@ -1751,34 +1798,38 @@ index 8a3f4c6..bc79e31 100644
  	    __FUNCTION__,
  	    cpuid_cache_info.c_dsize + cpuid_cache_info.c_isize,
 diff --git a/osfmk/arm/cpuid.h b/osfmk/arm/cpuid.h
-index ab0fa59..e3ed880 100644
+index ab0fa59..7748b99 100644
 --- a/osfmk/arm/cpuid.h
 +++ b/osfmk/arm/cpuid.h
-@@ -255,6 +255,9 @@ extern "C" {
+@@ -255,6 +255,12 @@ extern "C" {
  extern void do_cpuid(void);
  extern arm_cpu_info_t *cpuid_info(void);
  extern int cpuid_get_cpufamily(void);
 +#if defined(VMAPPLE)
 +extern bool cpuid_is_a12z(void);
++/* Rosetta wants the 4K pages of an Intel Mac, and those of 16K on the A12Z, which has no others */
++#define X86_64_PAGE_SHIFT      (cpuid_is_a12z() ? 14 : 12)
++#define X86_64_PMAP_FLAGS      (PMAP_CREATE_X86_64 | (cpuid_is_a12z() ? 0 : PMAP_CREATE_FORCE_4K_PAGES))
 +#endif
  extern int cpuid_get_cpusubfamily(void);
  
  extern void do_debugid(void);
 diff --git a/osfmk/arm/pmap.c b/osfmk/arm/pmap.c
-index 13eeb0e..2748dde 100644
+index 13eeb0e..edceff8 100644
 --- a/osfmk/arm/pmap.c
 +++ b/osfmk/arm/pmap.c
-@@ -69,6 +69,9 @@
+@@ -69,6 +69,10 @@
  #include <arm/cpu_data.h>
  #include <arm/cpu_data_internal.h>
  #include <arm/cpu_capabilities.h>
 +#if CONFIG_X86_64_COMPAT
 +#include <arm/cpu_x86_64_capabilities.h>
++#include <arm/cpuid.h>
 +#endif
  #include <arm/cpu_number.h>
  #include <arm/machine_cpu.h>
  #include <arm/misc_protos.h>
-@@ -1148,6 +1151,9 @@ static uint64_t asid_plru_gencount MARK_AS_PMAP_DATA = 0;
+@@ -1148,6 +1152,9 @@ static uint64_t asid_plru_gencount MARK_AS_PMAP_DATA = 0;
  SECURITY_READ_ONLY_LATE(pmap_t) sharedpage_pmap_4k;
  #endif
  SECURITY_READ_ONLY_LATE(pmap_t) sharedpage_pmap_default;
@@ -1788,7 +1839,7 @@ index 13eeb0e..2748dde 100644
  #endif
  
  #if XNU_MONITOR
-@@ -5700,6 +5706,13 @@ pmap_create_options_internal(
+@@ -5700,6 +5707,13 @@ pmap_create_options_internal(
  	p->nested = FALSE;
  	p->nested_pmap = PMAP_NULL;
  
@@ -1802,7 +1853,7 @@ index 13eeb0e..2748dde 100644
  #if ARM_PARAMETERIZED_PMAP
  	/* Default to the native pt_attr */
  	p->pmap_pt_attr = native_pt_attr;
-@@ -7797,6 +7810,12 @@ pmap_disable_user_jop(pmap_t pmap)
+@@ -7797,6 +7811,12 @@ pmap_disable_user_jop(pmap_t pmap)
  bool
  pmap_has_prot_policy(__unused pmap_t pmap, __unused bool translated_allow_execute, __unused vm_prot_t prot)
  {
@@ -1815,7 +1866,7 @@ index 13eeb0e..2748dde 100644
  	return false;
  }
  
-@@ -8979,6 +8998,15 @@ pmap_enter_options_addr(
+@@ -8979,6 +8999,15 @@ pmap_enter_options_addr(
  {
  	kern_return_t kr = KERN_FAILURE;
  
@@ -1831,7 +1882,7 @@ index 13eeb0e..2748dde 100644
  
  	PMAP_TRACE(2, PMAP_CODE(PMAP__ENTER) | DBG_FUNC_START,
  	    VM_KERNEL_ADDRHIDE(pmap), VM_KERNEL_ADDRHIDE(v), pa, prot);
-@@ -13074,6 +13102,35 @@ pmap_create_sharedpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *ke
+@@ -13074,6 +13103,35 @@ pmap_create_sharedpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *ke
  }
  
  
@@ -1848,7 +1899,7 @@ index 13eeb0e..2748dde 100644
 +
 +	(void) pmap_pages_alloc_zeroed(&pa, PAGE_SIZE, 0);
 +
-+	x86_64_sharedpage_pmap = pmap_create_options(NULL, 0x0, PMAP_CREATE_64BIT | PMAP_CREATE_X86_64);
++	x86_64_sharedpage_pmap = pmap_create_options(NULL, 0x0, PMAP_CREATE_64BIT | X86_64_PMAP_FLAGS);
 +	if (x86_64_sharedpage_pmap == NULL) {
 +		panic("%s: no pmap", __func__);
 +	}
@@ -1867,7 +1918,7 @@ index 13eeb0e..2748dde 100644
  /*
   * Asserts to ensure that the TTEs we nest to map the shared page do not overlap
   * with user controlled TTEs for regions that aren't explicitly reserved by the
-@@ -13131,6 +13188,12 @@ pmap_insert_sharedpage_internal(
+@@ -13131,6 +13189,12 @@ pmap_insert_sharedpage_internal(
  	} else {
  		sharedpage_vaddr = _COMM_PAGE32_BASE_ADDRESS;
  	}
@@ -1880,7 +1931,7 @@ index 13eeb0e..2748dde 100644
  
  
  	pmap_lock(pmap);
-@@ -13223,6 +13286,12 @@ pmap_unmap_sharedpage(
+@@ -13223,6 +13287,12 @@ pmap_unmap_sharedpage(
  	} else {
  		sharedpage_vaddr = _COMM_PAGE32_BASE_ADDRESS;
  	}
@@ -1893,7 +1944,7 @@ index 13eeb0e..2748dde 100644
  
  
  	ttep = pmap_ttne(pmap, sharedpage_level, sharedpage_vaddr);
-@@ -13278,7 +13347,11 @@ bool
+@@ -13278,7 +13348,11 @@ bool
  pmap_is_exotic(
  	pmap_t pmap __unused)
  {
@@ -1922,15 +1973,17 @@ index 80e1b18..11a9fab 100644
  	uint64_t                reserved7;
  	bool                    reserved8;
 diff --git a/osfmk/arm/thread.h b/osfmk/arm/thread.h
-index ad33177..4ffe837 100644
+index ad33177..ac5c659 100644
 --- a/osfmk/arm/thread.h
 +++ b/osfmk/arm/thread.h
-@@ -153,7 +153,11 @@ struct machine_thread {
+@@ -153,7 +153,13 @@ struct machine_thread {
  #if __arm64__
  	uint16_t                  exception_trace_code;
  #endif
 +#if CONFIG_X86_64_COMPAT
 +	uint8_t                   x86_64_compat;          /* runs translated code, which needs the memory order of x86_64 */
++	uint8_t                   x86_64_cpu_base;        /* added to the cpu number that translated code sees */
++	uint8_t                   x86_64_afpcr;           /* see handle_jit_perm_access() */
 +#else
  	uint8_t                   reserved7;
 +#endif /* CONFIG_X86_64_COMPAT */
@@ -1938,7 +1991,7 @@ index ad33177..4ffe837 100644
  	uint8_t                   disable_user_jop;
  	uint64_t                  rop_pid;
 diff --git a/osfmk/arm64/cswitch.s b/osfmk/arm64/cswitch.s
-index 12133f2..f7276fc 100644
+index 12133f2..3667b81 100644
 --- a/osfmk/arm64/cswitch.s
 +++ b/osfmk/arm64/cswitch.s
 @@ -155,14 +155,28 @@
@@ -1954,13 +2007,13 @@ index 12133f2..f7276fc 100644
  	str		$0, [$1, CPU_ACTIVE_THREAD]
 +#if CONFIG_X86_64_COMPAT
 +	/*
-+	 * Translated code gets its cpu number (sidt) by subtracting 4 from this one: on the hardware
-+	 * it was made for it only runs on the performance cores, which are 4 to 7.
++	 * On the A12Z, translated code gets its cpu number (sidt) by subtracting 4 from this one: there it only
++	 * runs on the performance cores, which are 4 to 7.
 +	 */
 +	ldrh	$4, [$1, CPU_NUMBER_GS]
 +	and		$2, $2, #(MACHDEP_CPUNUM_MASK)
-+	ldrb	$3, [$0, TH_X86_64_COMPAT]
-+	orr		$2, $2, $1, lsl #2
++	ldrb	$3, [$0, TH_X86_64_CPU_BASE]
++	orr		$2, $2, $1
 +	ldr		$1, [$0, TH_CTH_SELF]				// Get cthread pointer
 +#else /* CONFIG_X86_64_COMPAT */
  	ldr		$1, [$0, TH_CTH_SELF]				// Get cthread pointer
@@ -1998,15 +2051,16 @@ index 12133f2..f7276fc 100644
  
  
 diff --git a/osfmk/arm64/genassym.c b/osfmk/arm64/genassym.c
-index afe1659..32951ad 100644
+index afe1659..ae884a3 100644
 --- a/osfmk/arm64/genassym.c
 +++ b/osfmk/arm64/genassym.c
-@@ -125,6 +125,10 @@ main(int     argc,
+@@ -125,6 +125,11 @@ main(int     argc,
  	DECLARE("TH_DISABLE_USER_JOP", offsetof(struct thread, machine.disable_user_jop));
  #endif /* defined(HAS_APPLE_PAC) */
  
 +#if CONFIG_X86_64_COMPAT
 +	DECLARE("TH_X86_64_COMPAT", offsetof(struct thread, machine.x86_64_compat));
++	DECLARE("TH_X86_64_CPU_BASE", offsetof(struct thread, machine.x86_64_cpu_base));
 +#endif /* CONFIG_X86_64_COMPAT */
 +
  	/* These fields are being added on demand */
@@ -2050,21 +2104,22 @@ index 76410c9..345e89b 100644
  	b		exception_return_unint_tpidr_x3
  
 diff --git a/osfmk/arm64/pcb.c b/osfmk/arm64/pcb.c
-index ee7417e..1d088f0 100644
+index ee7417e..21bafac 100644
 --- a/osfmk/arm64/pcb.c
 +++ b/osfmk/arm64/pcb.c
-@@ -254,6 +254,10 @@ machine_thread_create(thread_t thread,
+@@ -254,6 +254,11 @@ machine_thread_create(thread_t thread,
  
  
  
 +#if CONFIG_X86_64_COMPAT
 +	thread->machine.x86_64_compat = (task != kernel_task) && task_is_translated(task);
++	thread->machine.x86_64_cpu_base = (thread->machine.x86_64_compat && cpuid_is_a12z()) ? 4 : 0;
 +#endif /* CONFIG_X86_64_COMPAT */
 +
  	bzero(&thread->machine.perfctrl_state, sizeof(thread->machine.perfctrl_state));
  	result = machine_thread_state_initialize(thread);
  
-@@ -272,6 +276,25 @@ done:
+@@ -272,6 +277,26 @@ done:
  	return result;
  }
  
@@ -2078,10 +2133,11 @@ index ee7417e..1d088f0 100644
 +machine_thread_set_x86_64_compat(thread_t thread, boolean_t compat)
 +{
 +	thread->machine.x86_64_compat = compat ? 1 : 0;
++	thread->machine.x86_64_cpu_base = (compat && cpuid_is_a12z()) ? 4 : 0;
 +	if (thread == current_thread()) {
 +		/* the cpu number that user space sees depends on it, see set_thread_registers */
 +		mp_disable_preemption();
-+		set_tpidrro((get_tpidrro() & ~(uintptr_t)MACHDEP_CPUNUM_MASK) | (cpu_number() & MACHDEP_CPUNUM_MASK) | (compat ? 4 : 0));
++		set_tpidrro((get_tpidrro() & ~(uintptr_t)MACHDEP_CPUNUM_MASK) | (cpu_number() & MACHDEP_CPUNUM_MASK) | thread->machine.x86_64_cpu_base);
 +		mp_enable_preemption();
 +	}
 +}
@@ -2091,7 +2147,7 @@ index ee7417e..1d088f0 100644
   * Routine: machine_thread_destroy
   *
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index 3aba0a1..676c99d 100644
+index 3aba0a1..302d523 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
 @@ -134,6 +134,8 @@ static bool handle_jit_perm_access(arm_saved_state_t *);
@@ -2113,7 +2169,7 @@ index 3aba0a1..676c99d 100644
  		printf("FPAC user pc=0x%llx esr=0x%x far=0x%llx\n",
  		    (unsigned long long)get_saved_state_pc(state), esr, (unsigned long long)far);
  		exception_type_t fpac_exc = EXC_BAD_ACCESS;
-@@ -901,6 +906,16 @@ handle_jit_perm_access(arm_saved_state_t *state)
+@@ -901,6 +906,64 @@ handle_jit_perm_access(arm_saved_state_t *state)
  	}
  
  	reg = instr & 0x1f;
@@ -2126,11 +2182,59 @@ index 3aba0a1..676c99d 100644
 +		add_saved_state_pc(state, 4);
 +		return true;
 +	}
++	if ((instr & ~0x20001f) == 0xd51ef2a0 && thread->machine.x86_64_compat) {   /* AFPCR, S3_6_C15_C2_5 */
++		/*
++		 * The M1 has two switches of the x86_64 floating-point unit: take small numbers for 0 (bit 0), and
++		 * make small results 0 (bit 1). The switch that every ARM processor has does both.
++		 */
++		if (instr & 0x200000) {
++			if (reg != 31) {
++				set_saved_state_reg(state, reg, thread->machine.x86_64_afpcr);
++			}
++		} else {
++			uint32_t *fpcr = &thread->machine.uNeon->ns_64.fpcr;
++
++			thread->machine.x86_64_afpcr = (reg == 31) ? 0 : (get_saved_state_reg(state, reg) & 3);
++			add_saved_state_pc(state, 4);
++			/* Rosetta writes FPCR in the next instruction, which would undo this. */
++			if (copyin(get_saved_state_pc(state), (char *)&instr, sizeof(instr)) == 0 && (instr & ~0x1f) == 0xd51b4400) {
++				reg = instr & 0x1f;
++				*fpcr = (reg == 31) ? 0 : (uint32_t)get_saved_state_reg(state, reg);
++			} else {
++				add_saved_state_pc(state, -4);
++			}
++			*fpcr = (*fpcr & ~(1U << 24)) | (thread->machine.x86_64_afpcr ? 1U << 24 : 0);
++		}
++		add_saved_state_pc(state, 4);
++		return true;
++	}
++	if (((instr & ~0x1f) == 0xd53cfac0 || (instr & ~0x1f) == 0xd53be040) && thread->machine.x86_64_compat) {   /* mrs x0, S3_4_C15_C10_6 */
++		/*
++		 * Rosetta for M1 reads the time with a register of that processor. Coming here takes far longer than
++		 * reading the time, so put the usual register, CNTVCT_EL0, in the instruction. All programs that have
++		 * the page may see that; to them it is the same. Another processor can still come here with the old
++		 * instruction in its cache.
++		 */
++		pmap_paddr_t pa = pmap_find_pa(current_map()->pmap, get_saved_state_pc(state));
++
++		if (pa != 0) {
++			if ((instr & ~0x1f) == 0xd53cfac0) {
++				*(volatile uint32_t *)phystokv(pa) = 0xd53be040 | reg;
++			}
++			CleanPoU_DcacheRegion(phystokv(pa), sizeof(instr));
++			InvalidatePoU_Icache();
++		}
++		if (reg != 31) {
++			set_saved_state_reg(state, reg, __builtin_arm_rsr64("CNTVCT_EL0"));
++		}
++		add_saved_state_pc(state, 4);
++		return true;
++	}
 +#endif /* CONFIG_X86_64_COMPAT */
  	if ((instr & ~0x1f) == msr) {
  		thread->jit_perm = (reg == 31) ? 0 : (uint32_t)get_saved_state_reg(state, reg);
  	} else if ((instr & ~0x1f) == mrs) {
-@@ -915,6 +930,66 @@ handle_jit_perm_access(arm_saved_state_t *state)
+@@ -915,6 +978,66 @@ handle_jit_perm_access(arm_saved_state_t *state)
  }
  #endif /* defined(VMAPPLE) */
  
@@ -2197,7 +2301,7 @@ index 3aba0a1..676c99d 100644
  static void
  handle_uncategorized(arm_saved_state_t *state)
  {
-@@ -1287,6 +1362,148 @@ handle_fp_trap(arm_saved_state_t *state, uint32_t esr)
+@@ -1287,6 +1410,148 @@ handle_fp_trap(arm_saved_state_t *state, uint32_t esr)
   */
  
  
@@ -2346,7 +2450,7 @@ index 3aba0a1..676c99d 100644
  static int
  handle_alignment_fault_from_user(arm_saved_state_t *state, kern_return_t *vmfr)
  {
-@@ -1297,6 +1514,7 @@ handle_alignment_fault_from_user(arm_saved_state_t *state, kern_return_t *vmfr)
+@@ -1297,6 +1562,7 @@ handle_alignment_fault_from_user(arm_saved_state_t *state, kern_return_t *vmfr)
  
  	return ret;
  }
@@ -2355,7 +2459,7 @@ index 3aba0a1..676c99d 100644
  
  static void
 diff --git a/osfmk/arm64/status.c b/osfmk/arm64/status.c
-index 9900e19..acb4004 100644
+index 9900e19..ea00e85 100644
 --- a/osfmk/arm64/status.c
 +++ b/osfmk/arm64/status.c
 @@ -31,6 +31,10 @@
@@ -2369,17 +2473,18 @@ index 9900e19..acb4004 100644
  #include <arm/vmparam.h>
  #include <arm/cpu_data_internal.h>
  #include <arm/misc_protos.h>
-@@ -1369,6 +1373,9 @@ machine_thread_dup(thread_t self,
+@@ -1369,6 +1373,10 @@ machine_thread_dup(thread_t self,
  	struct arm_saved_state *target_saved_state;
  
  	target->machine.cthread_self = self->machine.cthread_self;
 +#if CONFIG_X86_64_COMPAT
 +	target->machine.x86_64_compat = self->machine.x86_64_compat;
++	target->machine.x86_64_cpu_base = self->machine.x86_64_cpu_base;
 +#endif /* CONFIG_X86_64_COMPAT */
  
  	self_saved_state = self->machine.upcb;
  	target_saved_state = target->machine.upcb;
-@@ -1647,6 +1654,29 @@ thread_adjuserstack(thread_t thread,
+@@ -1647,6 +1655,29 @@ thread_adjuserstack(thread_t thread,
  }
  
  
@@ -2839,10 +2944,20 @@ index 9a40b7f..c72a06f 100644
  			fault_info->cs_bypass = TRUE;
  		} else {
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
-index fb594cd..6c3b009 100644
+index fb594cd..6ad59c6 100644
 --- a/osfmk/vm/vm_shared_region.c
 +++ b/osfmk/vm/vm_shared_region.c
-@@ -650,6 +650,18 @@ vm_shared_region_create(
+@@ -107,6 +107,9 @@
+ #include <mach/mach_vm.h>
+ 
+ #include <vm/vm_map.h>
++#if CONFIG_X86_64_COMPAT
++#include <arm/cpuid.h>
++#endif /* CONFIG_X86_64_COMPAT */
+ #include <vm/vm_shared_region.h>
+ 
+ #include <vm/vm_protos.h>
+@@ -650,6 +653,18 @@ vm_shared_region_create(
  			pmap_nesting_start = SHARED_REGION_NESTING_BASE_ARM64;
  			pmap_nesting_size = SHARED_REGION_NESTING_SIZE_ARM64;
  			break;
@@ -2861,18 +2976,30 @@ index fb594cd..6c3b009 100644
  #elif !defined(__arm__)
  		case CPU_TYPE_I386:
  			base_address = SHARED_REGION_BASE_X86_64;
-@@ -721,7 +733,9 @@ vm_shared_region_create(
+@@ -721,7 +736,9 @@ vm_shared_region_create(
  		struct pmap *pmap_nested;
  		int pmap_flags = 0;
  		pmap_flags |= is_64bit ? PMAP_CREATE_64BIT : 0;
 -
 +#if CONFIG_X86_64_COMPAT
-+		pmap_flags |= (cputype == CPU_TYPE_X86_64) ? PMAP_CREATE_X86_64 : 0;
++		pmap_flags |= (cputype == CPU_TYPE_X86_64) ? X86_64_PMAP_FLAGS : 0;
 +#endif /* CONFIG_X86_64_COMPAT */
  
  		pmap_nested = pmap_create_options(NULL, 0, pmap_flags);
  		if (pmap_nested != PMAP_NULL) {
-@@ -798,6 +812,11 @@ vm_shared_region_create(
+@@ -734,6 +751,11 @@ vm_shared_region_create(
+ 				vm_map_set_page_shift(sub_map,
+ 				    SIXTEENK_PAGE_SHIFT);
+ 			}
++#if CONFIG_X86_64_COMPAT
++			if (cputype == CPU_TYPE_X86_64) {
++				vm_map_set_page_shift(sub_map, X86_64_PAGE_SHIFT);
++			}
++#endif /* CONFIG_X86_64_COMPAT */
+ 
+ #elif (__ARM_ARCH_7K__ >= 2)
+ 			/* enforce 16KB alignment for watch targets with new ABI */
+@@ -798,6 +820,11 @@ vm_shared_region_create(
  	/* Initialize UUID and other metadata */
  	memset(&shared_region->sr_uuid, '\0', sizeof(shared_region->sr_uuid));
  	shared_region->sr_uuid_copied = FALSE;
@@ -2884,7 +3011,7 @@ index fb594cd..6c3b009 100644
  	shared_region->sr_images_count = 0;
  	shared_region->sr_images = NULL;
  #if __has_feature(ptrauth_calls)
-@@ -962,6 +981,17 @@ vm_shared_region_start_address(
+@@ -962,6 +989,17 @@ vm_shared_region_start_address(
  		*start_address = sr_base_address + sr_first_mapping;
  	}
  
@@ -2902,7 +3029,7 @@ index fb594cd..6c3b009 100644
  
  	uint32_t slide = shared_region->sr_slide;
  
-@@ -1485,7 +1515,10 @@ vm_shared_region_map_file_setup(
+@@ -1485,7 +1523,10 @@ vm_shared_region_map_file_setup(
  			vmk_flags.vmkf_already = TRUE;
  			/* no copy-on-read for mapped binaries */
  			vmk_flags.vmkf_no_copy_on_read = 1;
@@ -2914,7 +3041,7 @@ index fb594cd..6c3b009 100644
  
  			/* establish that mapping, OK if it's "already" there */
  			if (map_port == MACH_PORT_NULL) {
-@@ -1611,7 +1644,13 @@ vm_shared_region_map_file_setup(
+@@ -1611,7 +1652,13 @@ vm_shared_region_map_file_setup(
  	if (file_first_mappings[0] != (mach_vm_offset_t)-1) {
  		*first_mapping = file_first_mappings[0];
  	}
@@ -2929,7 +3056,7 @@ index fb594cd..6c3b009 100644
  
  	if (kr != KERN_SUCCESS) {
  		/* the last mapping we tried (mappings[i]) failed ! */
-@@ -1799,6 +1838,23 @@ vm_shared_region_map_file_final(
+@@ -1799,6 +1846,23 @@ vm_shared_region_map_file_final(
  	struct _dyld_cache_image_text_info *sr_image_layout;
  	boolean_t                 locally_built = FALSE;
  

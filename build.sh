@@ -59,8 +59,7 @@ rm -f bin/qemu-system-aarch64     # overwriting a signed program in place breaks
 cp work/qemu-build/qemu-system-aarch64 bin/
 
 echo "==> Kernel"
-fetch xnu "$XNU_REPO" "$XNU_REV" patches/xnu.patch
-fetch xnu-dtk "$XNU_REPO" "$XNU_REV" patches/xnu.patch patches/xnu-dtk.patch
+fetch xnu "$XNU_REPO" "$XNU_REV" patches/xnu.patch patches/xnu-dtk.patch
 rm -rf work/kernel-sdk work/shims
 cp -R support/kernel-sdk support/shims work/
 mkdir -p work/kernel-sdk/usr/local/lib/kernel
@@ -90,9 +89,7 @@ rm -f work/kernel-sdk/usr/local/lib/kernel/libfirehose_kernel.a
 xcrun libtool -static -o work/kernel-sdk/usr/local/lib/kernel/libfirehose_kernel.a work/firehose_buffer.o
 kernel xnu all
 cp work/xnu-build/obj/RELEASE_ARM64_VMAPPLE/kernel.release.vmapple share/kernel
-kernel xnu-dtk all
-cp work/xnu-dtk-build/obj/RELEASE_ARM64_VMAPPLE/kernel.release.vmapple share/kernel-dtk
-if strings bin/qemu-system-aarch64 share/kernel share/kernel-dtk | grep -F -e "$work/" -e "$root/" -e "$realwork/" -e "$realroot/"; then
+if strings bin/qemu-system-aarch64 share/kernel | grep -F -e "$work/" -e "$root/" -e "$realwork/" -e "$realroot/"; then
     echo "a path of this Mac is in a program"; exit 1
 fi
 
@@ -113,7 +110,7 @@ if strings bin/bigsur-vz bin/bigsur-vz-image | grep -F -e "$HOME/" -e "$root/" -
 fi
 
 echo "==> Graphics driver"
-xcrun clang -arch arm64e -mmacosx-version-min=11.0 -fobjc-arc -Os -Wall -Wl,-no_warn_inits -dynamiclib \
+xcrun clang -arch arm64e -arch x86_64 -mmacosx-version-min=11.0 -fobjc-arc -Os -Wall -Wl,-no_warn_inits -dynamiclib \
     -framework Foundation -framework Metal -o share/readback.dylib src/readback.m \
     -install_name /System/Library/Extensions/AppleParavirtGPUMetalIOGPUFamily.bundle/Contents/Resources/readback.dylib
 # For the Developer Transition Kit. Programs for Intel processors use the graphics driver too, but not its compiler.

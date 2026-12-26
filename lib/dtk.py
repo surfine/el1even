@@ -26,7 +26,6 @@ BETA = "20A5299w"
 # The number is the value of the kernel's boot-arg old_system.
 SYSTEMS = {BETA: ("macOS 11.0 beta 1", 2), "20D91": ("macOS 11.2.3", 1)}
 CORES = 8
-X86_64 = 0x01000007
 
 # The parts of the update in the 11.7.11 installer that hold the drivers. They are sorted by the size
 # of the files in them, so the other parts have none that we need.
@@ -177,7 +176,7 @@ def install(disk, drivers, build):
             gpudriver.copy(root / EXTENSIONS / METAL, bundle)
             shutil.copyfile(root / POLICY, work / "syspolicyd")
         program = bundle / "Contents/MacOS" / gpudriver.NAME
-        for cpu in (gpudriver.ARM64, X86_64):
+        for cpu in (gpudriver.ARM64, gpudriver.X86_64):
             gpudriver.add_library(program, f"/{EXTENSIONS}/{METAL}/{LIBRARY}", cpu)
         (bundle / LIBRARY).parent.mkdir(exist_ok=True)
         for name in (LIBRARY, COMPILER):

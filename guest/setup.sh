@@ -24,14 +24,20 @@ mount | grep -q " on $data " || finish "failed: cannot mount the data volume"
 
 # ditto may not write the labels of System Integrity Protection, so it always reports errors.
 # rootless-init writes them at the next start; mkdisk.py leaves the marker file that it looks for.
-# The systems of the Developer Transition Kit cannot do that (see mkdisk.py). There, only Rosetta minds.
+# The systems of the Developer Transition Kit cannot do that (see mkdisk.py), so the folders of Rosetta get
+# them below.
 chown 0:80 $data && chmod 775 $data
 ditto $template $data 2>/dev/null
 # com.apple.Boot.plist is protected too; only Intel Macs read it.
 missing=$(cd $template && find . ! -name com.apple.Boot.plist | while IFS= read -r f; do [ -e "$data/$f" ] || [ -L "$data/$f" ] || echo "$f"; done)
 [ -z "$missing" ] || finish "failed: files are missing: $missing"
 
-if [ -e $data/Library/Apple/usr/libexec/oah/oahd ]; then
+# rootless-init leaves out folders such as /Library, and in a running macOS nobody can lock them. The
+# installer of Rosetta only works if every folder above its files is locked (see also update.sh).
+(cd $template && find . -flags +sunlnk) | while IFS= read -r f; do
+    [ ! -e "$data/$f" ] || chflags sunlnk "$data/$f"
+done
+if [ ! -e /System/Volumes/Preboot/*/var/db/.com.apple.templatemigration ]; then
     for f in $data/Library/Apple $data/private/var/db/oah; do
         [ ! -e $f ] || chflags -R restricted $f
     done

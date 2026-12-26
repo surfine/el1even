@@ -87,6 +87,19 @@ before you use `--vz`.
 If you close the window, `bigsur` asks before it stops the virtual Mac. This is like holding the
 power button of a real Mac, with the same effect on the document you did not save.
 
+## Programs for Intel Macs
+
+They run, through Apple's own Rosetta 2. macOS asks to install it the first time you open
+such a program. Click Install. Or open Terminal inside the virtual Mac:
+
+```bash
+softwareupdate --install-rosetta --agree-to-license
+```
+
+Rosetta comes straight from Apple, and the license is between you and them. If you made your virtual
+Mac with version 0.2.0 or earlier, shut it down and run `bigsur update` on your own Mac first. For the
+kit below, that is `bigsur update --dtk`.
+
 ## The Developer Transition Kit
 
 In June 2020 Apple lent developers a Mac mini with the chip of an iPad. Then it asked for them back.
@@ -99,10 +112,11 @@ the files of macOS, and does not pass them on.
 
 | macOS | Where to get it | Rosetta |
 | --- | --- | --- |
-| 11.0 beta 1 (20A5299w), the one in the film | Apple gave it to members of the Universal App Quick Start Program. [AppleDB](https://appledb.dev/firmware/macOS/20A5299w.html) lists Apple's links as no longer active, so you need a copy from back then: `UniversalMac_11.0_20A5299w_Restore.ipsw`, 14,279,816,320 bytes | Yes, it is part of the file |
-| 11.2.3 (20D91) | Still on Apple's server. [`ipsw`](https://github.com/blacktop/ipsw) finds the address | No |
+| 11.0 beta 1 (20A5299w), the one in the film | Apple's own links [no longer work](https://appledb.dev/firmware/macOS/20A5299w.html). Other people keep copies at the [Internet Archive](https://archive.org/details/UniversalMac_11.0_20A5299w_Restore.ipsw) and [BetaArchive](https://www.betaarchive.com/database//view_release.php?uuid=096e119d-b2bc-4c14-900f-5b36ccf1fd2d). The file is `UniversalMac_11.0_20A5299w_Restore.ipsw`, 14,279,816,320 bytes | Part of the file |
+| 11.2.3 (20D91) | Still on Apple's server. [`ipsw`](https://github.com/blacktop/ipsw) finds the address | [From Apple](#programs-for-intel-macs) |
 
-Our copy of the beta has this SHA-256:
+The two archives have nothing to do with Apple or with this project. If you download from them, you do
+so at your own risk. Compare the file with the SHA-256 of our copy before you use it:
 
 ```
 e05ca3bb7b64e529864cdb6bf4f6bb34571c88516f00aea4fce9e15e86f038d3
@@ -133,7 +147,7 @@ What it does like the real one:
 - Programs get an illegal instruction where the A12Z would give them one.
 - Metal reports the A12Z's GPU family and limits. Tile shaders and ASTC textures work.
 - Memory comes in pages of 16 KB, also for Rosetta. Programs cannot run virtual machines.
-- With the beta, programs for Intel Macs run. AVX does not, as in 2020.
+- Programs for Intel Macs run. AVX does not, as in 2020.
 
 What it cannot do:
 
@@ -151,8 +165,6 @@ work with the newer kernel, so apps can reach more than they should.
 
 We would rather you read it here than find out at midnight.
 
-- Programs for Intel Macs do not run in 11.7.11, because it comes without Rosetta. They do run in
-  the first beta, see [above](#the-developer-transition-kit).
 - There is no microphone, camera, Bluetooth or Wi-Fi. The network looks like a cable. On the
   bright side, nobody can see you in a video call.
 - You cannot copy and paste between the two Macs, or share folders. Use the network.
@@ -189,7 +201,8 @@ The files of the system volume are as Apple made them, except the driver for the
 chip. System Integrity Protection stays on. Four things differ from a normal Mac:
 
 - The kernel is Apple's open source kernel for Big Sur with [changes](patches/xnu.patch) for
-  virtual hardware that came later.
+  virtual hardware that came later, and with [more](patches/xnu-dtk.patch) for Rosetta. Apple left that
+  part out of the source.
 - [`lib/gpupatch.py`](lib/gpupatch.py) corrects errors in Big Sur's driver for the virtual
   graphics chip. Without the corrections, the picture freezes after a while or shows old
   frames. The file explains each one.
@@ -201,7 +214,7 @@ chip. System Integrity Protection stays on. Four things differ from a normal Mac
 The Developer Transition Kit needs more, because its two systems came before Apple's drivers for a
 virtual Mac. [`lib/dtk.py`](lib/dtk.py) gives them the ones of 11.7.11 and the hardware
 description of the kit. The kernel has [more changes](patches/xnu-dtk.patch), so that it runs
-an older system and Rosetta. QEMU looks through every page of code before the virtual Mac runs it, and
+an older system. QEMU looks through every page of code before the virtual Mac runs it, and
 hides the instructions that came after the A12Z. [Another library](src/dtk) does the same for
 Metal.
 

@@ -4,5 +4,4 @@ __pycache__/
 /dist/
 /work/
 /share/kernel
-/share/kernel-dtk
 /share/*.dylib

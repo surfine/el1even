@@ -8,8 +8,8 @@ A release also holds the programs below. Each keeps its own license.
 | Part | Files | License | Source |
 | --- | --- | --- | --- |
 | QEMU, changed | `bin/qemu-system-aarch64` | [GPL 2.0](qemu-GPL-2.0.txt); some files are under the other licenses named in them | [steelbrain/qemu-reims-vgpu](https://github.com/steelbrain/qemu-reims-vgpu) with `patches/qemu.patch`. Each release has the complete source as `qemu-el1even-source.tar.xz` |
-| XNU, Apple's kernel, changed | `share/kernel`, `share/kernel-dtk` | [APSL 2.0](xnu-APSL-2.0.txt) | [apple-oss-distributions/xnu](https://github.com/apple-oss-distributions/xnu), tag `xnu-7195.141.2`, with `patches/xnu.patch`, and for `kernel-dtk` also `patches/xnu-dtk.patch` |
-| libdispatch, part of the kernel | `share/kernel`, `share/kernel-dtk` | [Apache 2.0](libdispatch-Apache-2.0.txt) | [apple-oss-distributions/libdispatch](https://github.com/apple-oss-distributions/libdispatch), tag `libdispatch-1271.120.2` |
+| XNU, Apple's kernel, changed | `share/kernel` | [APSL 2.0](xnu-APSL-2.0.txt) | [apple-oss-distributions/xnu](https://github.com/apple-oss-distributions/xnu), tag `xnu-7195.141.2`, with `patches/xnu.patch` and `patches/xnu-dtk.patch` |
+| libdispatch, part of the kernel | `share/kernel` | [Apache 2.0](libdispatch-Apache-2.0.txt) | [apple-oss-distributions/libdispatch](https://github.com/apple-oss-distributions/libdispatch), tag `libdispatch-1271.120.2` |
 | Ambrosia, the firmware | `share/ambrosia.bin` | [GPL 2.0 or later](GPL-2.0-or-later.txt) or LGPL 3.0 or later, as [its notice](ambrosia.txt) says, with [these parts](ambrosia-third-party.md) | [steelbrain/ambrosia](https://github.com/steelbrain/ambrosia), release 0.1.4 |
 | Ambrosia, part of the program for `--vz` | `bin/bigsur-vz-image` | the same | the same, tag `v0.1.5`, with `src/vz/image` |
 | Rust standard library, part of the program for `--vz` | `bin/bigsur-vz-image` | [MIT](rust-MIT.txt), or Apache 2.0 | [rust-lang/rust](https://github.com/rust-lang/rust), release 1.99.1 |

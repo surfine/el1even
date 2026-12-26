@@ -3,7 +3,7 @@
 The driver gives programs wrong data when they read a texture; readback.m explains the errors.
 The driver's own code stays as it is. It only gets one more library to load. That changes its
 signature, so the driver is signed again on this Mac, and the list of programs that the kernel
-trusts from the start (the trust cache) gets the two new hashes.
+trusts from the start (the trust cache) gets the new hashes.
 """
 import os
 import pathlib
@@ -25,12 +25,13 @@ BUNDLE = f"System/Library/Extensions/{NAME}.bundle"
 LIBRARY = "Contents/Resources/readback.dylib"
 SYSTEM, DATA = mkdisk.VOLUMES[:2]
 ARM64 = 0x0100000C
+X86_64 = 0x01000007
 LOAD_DYLIB = 0xC
 RESTRICTED = 0x80000        # protected by System Integrity Protection
 SHA256 = 2
 
 
-def add_library(program, path, cpu=ARM64):
+def add_library(program, path, cpu):
     """Let one part of a program for two processors load the library at `path`."""
     data = bytearray(program.read_bytes())
     magic, count = struct.unpack_from(">II", data)
@@ -104,7 +105,8 @@ def install(disk):
             program, library = new / "Contents/MacOS" / NAME, new / LIBRARY
             library.parent.mkdir(exist_ok=True)
             shutil.copyfile(mkdisk.ROOT / "share/readback.dylib", library)
-            add_library(program, f"/{BUNDLE}/{LIBRARY}")
+            for cpu in (ARM64, X86_64):
+                add_library(program, f"/{BUNDLE}/{LIBRARY}", cpu)
             library.chmod(0o755)
             for p in (library, new):
                 mkdisk.run("codesign", "--force", "--sign", "-", "--timestamp=none", p)
