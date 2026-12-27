@@ -1,5 +1,7 @@
 [Back to EL1EVEN](../README.md)
 
+English | [简体中文](README.zh-CN.md)
+
 # How the film was made
 
 These programs made parts of the [EL1EVEN film](https://www.bilibili.com/video/BV1T1SLzaELX/).
@@ -18,6 +20,17 @@ shape and every surface is computed.
 
 They were tested on a Mac with Apple silicon. The results go to the folder `work`. To use another
 folder, set `EL1EVEN_FILM_WORK`.
+
+<details>
+<summary>From plain shapes to the film</summary>
+
+![Three steps: a smooth plastic penguin, the same scene in green and purple, and gentoo penguins with feathers and a chick](../docs/making/penguins.jpg)
+
+![Three sets as plain shapes, and the same sets in the film](../docs/making/sets.jpg)
+
+The [making of EL1EVEN](../docs/making-of.md) has the story.
+
+</details>
 
 ## Models
 

@@ -5,6 +5,8 @@ description: Port a modern Mac program to Apple's Developer Transition Kit (Mac 
 
 # Port a program to the Developer Transition Kit
 
+English | [简体中文](SKILL.zh-CN.md)
+
 A program for today's Macs fails on the kit for two separate reasons:
 
 1. **The processor.** The A12Z is an ARMv8.3 chip. Compilers for the Mac assume an M1 or later. The

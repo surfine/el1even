@@ -1,5 +1,7 @@
 # Web views and Electron
 
+English | [简体中文](web.zh-CN.md)
+
 ## Electron
 
 Electron 38 needs macOS 12. [Electron 37 is the last line for macOS 11](https://www.electronjs.org/docs/latest/breaking-changes), and it gets no more

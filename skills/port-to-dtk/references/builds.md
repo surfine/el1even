@@ -1,5 +1,7 @@
 # Build settings by language
 
+English | [简体中文](builds.zh-CN.md)
+
 After each build, run `check.py` on the result. It is the only proof that the settings reached every file.
 
 ## C, C++, Objective-C

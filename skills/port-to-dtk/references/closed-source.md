@@ -1,5 +1,7 @@
 # A program without source code
 
+English | [简体中文](closed-source.zh-CN.md)
+
 `adapt.py` changes a copy of the finished app. The original stays as it is.
 
 It replaces processor instructions that the A12Z lacks, and it adds a small library with what macOS 11 lacks.

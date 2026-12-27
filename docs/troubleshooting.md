@@ -1,5 +1,7 @@
 [Back to EL1EVEN](../README.md)
 
+English | [简体中文](troubleshooting.zh-CN.md)
+
 # Find a fault
 
 This page is for you, and for a coding agent that helps you. To hand it over, tell your agent:
@@ -34,6 +36,10 @@ Read the part "What stands out" first. Then look for your case here.
 | `there is a virtual Mac in … already` | Start it with `bigsur start`. Only `bigsur delete` removes it, with everything in it |
 
 ## It does not start, or the window stays black
+
+![A black window with the words: Guest has not initialized the display (yet)](making/not-yet.jpg)
+
+This text is normal for some seconds. It means that macOS has not begun to draw. If it stays, or the window is only black:
 
 1. Close the window. Run `bigsur start --verbose` and wait a minute.
 2. Run `bigsur report`.

@@ -1,5 +1,7 @@
 [Back to EL1EVEN](../README.md)
 
+English | [简体中文](virtualization-framework.zh-CN.md)
+
 # Big Sur on Virtualization.framework
 
 Apple's Virtualization.framework runs macOS guests from version 12. EL1EVEN starts macOS 11.7.11 on it, with GPU acceleration and
@@ -51,6 +53,10 @@ configuration, and changes the ID in the answer.
 
 The USB keyboard and pointer have the opposite problem. They carry Apple's vendor ID with product IDs that Big Sur does not know, so its
 driver leaves them alone. The kernel gives them another vendor ID.
+
+![The first black screen, then a desktop that asks for its keyboard, then a calculator that shows 12345](making/vz.jpg)
+
+Before that, macOS opened the assistant for keyboards that it does not know, as in the second picture.
 
 ## Two faults that took many starts to find
 

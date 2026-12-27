@@ -1,5 +1,7 @@
 # Licenses
 
+English | [简体中文](README.zh-CN.md)
+
 The scripts and programs in this repository are under the MIT license in [LICENSE](../LICENSE),
 except these: the files in `patches/` are under the license of the program that they change, and
 the headers in `support/kernel-sdk` are Apple's, under [Apache 2.0](libdispatch-Apache-2.0.txt).

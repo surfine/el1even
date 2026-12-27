@@ -1,5 +1,7 @@
 [Back to EL1EVEN](../README.md)
 
+English | [简体中文](glade.zh-CN.md)
+
 # Glade and Vapor, the switches for Big Sur's design
 
 Inside Apple, the new design of Big Sur had the name Glade. It was a feature flag. With the flag off, the same system looks like Catalina.
@@ -19,7 +21,7 @@ first developer beta. This page adds the April build, Vapor in beta 1, and why t
 | --- | --- | --- | --- |
 | 20A2261g, April 2020 | Mac OS X 10.16 | `NSApplicationGatherMetrics` | Off and hidden |
 | 20A2314a, June 2020 | macOS 10.16 | `Glade` | On, but hidden, so it is off |
-| 20A5299w, public beta 1 | macOS 11.0 | `Glade` | On |
+| 20A5299w, public beta 1 | macOS 10.16 Beta | `Glade` | On |
 
 ### On, but hidden
 
@@ -43,7 +45,14 @@ A second file without `Hidden` turns the design on after a restart.
 20A2261g calls the flag `NSApplicationGatherMetrics`. The flag alone does nothing there. You also need the preference
 `NSApplicationEnableMetricsGathering`. With both on, windows have the new design. The apps keep their old icons.
 
-![Build 20A2261g with the flag off and on](glade-20A2261g.png)
+![Build 20A2261g with the flag off and on](glade-20A2261g.jpg)
+
+<details>
+<summary>The apps of that build, and its About This Mac</summary>
+
+![Build 20A2261g with the look of Catalina, a folder full of Apple's internal apps, and About This Mac with version 10.16](internal-apps.jpg)
+
+</details>
 
 20A2314a still has that preference. AppKit looks at it first, and reads Glade only if the preference is not set.
 
@@ -67,6 +76,8 @@ Glade and Vapor do not need each other:
   Apple showed it. It has a button for Screen Capture, which is not in the one of June.
 - Beta 1 with Vapor off looks like Big Sur, but Control Center is gone and the old Notification Center is back.
 
+![Beta 1 with Vapor off. The windows are those of Big Sur, and the menu bar has no Control Center](vapor-beta1.jpg)
+
 ## Turn them off yourself
 
 You need beta 1 on [the virtual kit](../README.md#the-developer-transition-kit). Open Terminal there:
@@ -85,6 +96,15 @@ sudo /usr/libexec/PlistBuddy -c "Add :NotificationCenter:Vapor:Enabled bool fals
 ```
 
 Then restart. To get Big Sur back, delete `Global.plist` and restart again.
+
+On 20A2314a, use the same commands with `true` to turn the new parts on. On 20A2261g, Vapor works the same way. Glade has the other name
+there, and a second setting:
+
+```bash
+sudo mkdir -p /Library/Preferences/FeatureFlags
+sudo /usr/libexec/PlistBuddy -c "Add :AppKit:NSApplicationGatherMetrics:Enabled bool true" /Library/Preferences/FeatureFlags/Global.plist
+defaults write -g NSApplicationEnableMetricsGathering -bool true
+```
 
 Use `Global.plist`. The internal builds also read a file for each part, such as `Domain/AppKit.plist`, in the same folder. For Glade,
 beta 1 does not.

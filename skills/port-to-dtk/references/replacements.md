@@ -1,5 +1,7 @@
 # What to use on macOS 11 instead
 
+English | [简体中文](replacements.zh-CN.md)
+
 The first column needs a newer macOS. Keep it for newer systems, behind `if #available`.
 
 | Newer | Since | On macOS 11 |
