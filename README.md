@@ -8,7 +8,7 @@ back to macOS 12. This one goes to eleven.
 **[Watch the full film on Bilibili](https://www.bilibili.com/video/BV1T1SLzaELX/)** (4.5 minutes). We
 remade the Mac demo of WWDC20 inside a virtual machine. The Mac screens are real recordings. The
 robots and the penguins are computer graphics, and the voices are synthetic. No penguin was asked
-to keep its distance.
+to keep its distance. The programs that drew the penguins and wrote the music are in [film](film).
 
 There are two virtual Macs in here:
 
@@ -65,6 +65,8 @@ defaults write -g NSApplicationEnableMetricsGathering -bool true
 The apps of 20A2261g keep their old icons.
 
 </details>
+
+[More about Glade](docs/glade.md), with a picture of the April build.
 
 ## Bring your software to the kit
 
@@ -142,8 +144,17 @@ You can do the same from Terminal. The command is `bigsur`:
 | --- | --- |
 | `bigsur start` | Starts the virtual Mac |
 | `bigsur start --vz` | Starts it on Apple's Virtualization.framework instead of QEMU |
+| `bigsur set vm --share ~/Shared --clipboard` | [Shares a folder and the clipboard](#share-files-and-the-clipboard) |
 | `bigsur update` | Gives it the newest kernel and graphics driver. Run this after you install a new version of el1even |
+| `bigsur stop` | Shuts it down. This needs [Remote Login](#copies-scripts-and-remote-login) |
+| `bigsur clone vm test` | Makes a copy with the name `test` |
+| `bigsur list` | Shows your virtual Macs |
+| `bigsur exec vm sw_vers` | Runs a command in it. This needs [Remote Login](#copies-scripts-and-remote-login) too |
+| `bigsur report` | Writes a file that helps to find a fault |
 | `bigsur delete` | Deletes the virtual Mac and all files in it |
+
+The usual virtual Mac has the name `vm`, and the Developer Transition Kit has the name `dtk`. Put the name after the command,
+as in `bigsur start test`. Without a name, `bigsur` uses `vm`.
 
 If Terminal does not find `bigsur`, use `~/.local/bin/bigsur`.
 
@@ -161,8 +172,79 @@ If you have Apple's `InstallAssistant.pkg` for 11.7.11, add `--installer` and it
 `bigsur` does not download those files again.
 
 `bigsur create --help` lists all options. `--dir` puts the virtual Mac on another disk. Add the
-same `--dir` to `start`, `update` and `delete`. macOS can ask once for permission to use files on
+same `--dir` to the other commands. For `clone` and `exec`, give the path instead of the name. macOS can ask once for permission to use files on
 that disk.
+
+</details>
+
+### Share files and the clipboard
+
+Make a folder for the files, and turn on what you want. It counts from the next start:
+
+```bash
+mkdir -p ~/Shared
+bigsur set vm --share ~/Shared --clipboard
+bigsur start vm
+```
+
+The folder is **Shared** in Finder, and `/Volumes/Shared` in Terminal. Text that you copy on one Mac can be pasted on the
+other. If you made the virtual Mac with version 0.5.0 or earlier, shut it down and run `bigsur update` first.
+
+The first time that an app opens the folder, macOS asks if it may use files on a network volume. Click OK.
+
+<details>
+<summary>More about sharing</summary>
+
+- Everything in the virtual Mac can read, change and delete the files in this folder. So share a folder with copies, not
+  your documents. With `--read-only` after `--share`, it can only read.
+- `--no-share` and `--no-clipboard` turn it off. `bigsur set vm` shows what is on.
+- The clipboard works for text only, up to 1 MB. Each Mac can read what you copy on the other, passwords too.
+- Commands from `bigsur exec` cannot open the folder, because macOS has nobody to ask then. Copy the files with
+  [`tar`](#copies-scripts-and-remote-login) instead.
+- macOS adds files that start with `._` for tags and other extra data. You can delete them on your Mac.
+- Both work with `--vz` too.
+- No port opens on your Mac for the folder. The program that serves it cannot reach files outside it.
+
+</details>
+
+### Copies, scripts and Remote Login
+
+Make a copy before you try something risky. It is ready in a moment, and takes up space only for what you change later:
+
+```bash
+bigsur clone vm test
+```
+
+`exec` and `stop` use the Remote Login of macOS 11, which is off at first. Shut the virtual Mac down and turn it on:
+
+```bash
+bigsur update vm --ssh
+```
+
+Then a script can do all of it:
+
+```bash
+bigsur start test --no-graphics
+bigsur exec --wait 90 test sw_vers
+bigsur stop test
+```
+
+<details>
+<summary>More about these commands</summary>
+
+The names and options follow [tart](https://github.com/openai/tart) where that is possible.
+
+- `exec` runs the command as the user of the virtual Mac, and ends with the same status. `-i` passes on standard input, and `-t` gives
+  the command a terminal. For a pipe or a variable, use `sh -c '...'`.
+- To copy files in: `tar cf - Some.app | bigsur exec -i vm tar xf -`. They go to the home folder.
+- `stop` does not save open documents. If the virtual Mac does not answer, `--force` stops it at once, as if you pull the plug.
+- With QEMU, only programs on your Mac can reach Remote Login. With `--vz`, the virtual Mac has an address of its own,
+  and `bigsur ip` shows it.
+- Remote Login uses a key that `bigsur` makes for this virtual Mac. Anybody who can read its folder can log in.
+  Passwords work too, as on any Mac with Remote Login.
+- `bigsur update vm --no-ssh` turns it off again.
+- A copy has the same accounts, passwords and key as the original.
+- Remote Login does not work with 11.0 beta 1 and the internal builds of the kit.
 
 </details>
 
@@ -285,7 +367,7 @@ We would rather you read it here than find out at midnight.
 
 - There is no microphone, camera, Bluetooth or Wi-Fi. The network looks like a cable. On the
   bright side, nobody can see you in a video call.
-- You cannot copy and paste between the two Macs, or share folders. Use the network.
+- You can copy and paste text between the two Macs, but not pictures or files. Use the shared folder for those.
 - You cannot save the state of a running virtual Mac. Shut it down as you would a real one.
 - Software Update inside the virtual Mac cannot install a new macOS. If you want a new macOS, you
   are already sitting in front of one.
@@ -298,11 +380,14 @@ We would rather you read it here than find out at midnight.
 The message names a log file.
 
 **The window stays black for more than a minute.** That is not dark mode. Close it. Run `bigsur start --verbose`,
-wait a minute, and look at `console.log` in `~/Library/Application Support/bigsur/vm` (or `dtk`, for the kit).
+wait a minute, and then run `bigsur report`.
 
-**To report a problem,** open an [issue](https://github.com/surfine/el1even/issues). Say which Mac
-and which macOS you have, and whether you used `--vz`. Add `console.log`, and `qemu.log` or
-`vz.log` from the same folder. The logs can contain names from the virtual Mac, so read them first.
+**Something else, or you want to know why.** `bigsur report` writes one file with the settings, the logs and the latest
+crash reports from inside the virtual Mac. Add `--dtk` for the kit. The [troubleshooting page](docs/troubleshooting.md)
+says how to read it. If you use a coding agent, give it that page. It also says what the agent must leave alone.
+
+**To report a problem,** open an [issue](https://github.com/surfine/el1even/issues) and add the report. `bigsur` leaves out
+your name and serial number, but a log can contain other private words. Read the file first.
 
 ## How it works
 
@@ -347,6 +432,7 @@ the framework a memory image that looks like a Linux kernel. In short, Big Sur w
 penguin costume on, and nobody at the door asks. That part of the framework has no
 graphics chip for Macs. The changed kernel therefore passes what the graphics driver asks for to
 the first program, which hands it to Apple's ParavirtualizedGraphics.
+[This page](docs/virtualization-framework.md) has the details and the limits.
 
 </details>
 
@@ -355,7 +441,7 @@ the first program, which hands it to Apple's ParavirtualizedGraphics.
 You need Xcode 27, Homebrew and [Rust](https://rustup.rs).
 
 ```bash
-brew install ninja pkgconf glib pixman libslirp dtc nettle
+brew install ninja pkgconf glib pixman libslirp dtc nettle spice-protocol
 ./build.sh
 ./bigsur create
 ```
@@ -370,6 +456,7 @@ We stand on the shoulders of people who did the hard parts:
   wrote the [Ambrosia](https://github.com/steelbrain/ambrosia) firmware. `--vz` uses it too.
 - The [QEMU](https://www.qemu.org) project, and Alexander Graf and Phil Dennis-Jordan for the
   `vmapple` machine and the paravirtual graphics device.
+- [unfs3](https://github.com/unfs3/unfs3) serves the shared folder, with [changes](patches/unfs3.patch).
 - Apple publishes [XNU](https://github.com/apple-oss-distributions/xnu). What the kernel does for Rosetta follows
   the later version 8792.
 - [TheBobPony](https://x.com/TheBobPony) found the way to turn Glade off in beta 1.

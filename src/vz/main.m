@@ -9,10 +9,12 @@
 #import <AppKit/AppKit.h>
 #import <IOSurface/IOSurface.h>
 #import <QuartzCore/QuartzCore.h>
+#import <poll.h>
 #import <pthread/qos.h>
 #import <stdatomic.h>
 #import <CommonCrypto/CommonCrypto.h>
 #import <mach/mach_time.h>
+#import "../clipboard.h"
 
 #define RAM_BASE 0x70000000ull
 #define RING 256
@@ -364,6 +366,31 @@ static void serve(void) {
 #include "test.m"
 #endif
 
+// The clipboard. Its text goes through a serial port of its own to src/guest/clipboard.m.
+static int clipboard_in, clipboard_out;
+static void broken(void) { for (;;) sleep(1000); }      // go on without the clipboard
+static void confused(void) {
+    char rest[4096];
+    fprintf(stderr, "%.2f clipboard: starting again\n", now() - t0);
+    for (struct pollfd p = {clipboard_in, POLLIN}; poll(&p, 1, 100) > 0 && read(clipboard_in, rest, sizeof rest) > 0;) {}
+}
+static void connected(void) { offer(); }
+
+// The shared folder. The guest's src/guest/relay.c connects to this port, and each connection gets a server of its own.
+@interface Folder : NSObject <VZVirtioSocketListenerDelegate>
+@end
+@implementation Folder { @public NSString *command; }
+- (BOOL)listener:(VZVirtioSocketListener *)l shouldAcceptNewConnection:(VZVirtioSocketConnection *)c fromSocketDevice:(VZVirtioSocketDevice *)d {
+    NSTask *server = [NSTask new];
+    server.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
+    server.arguments = @[@"-c", [@"exec " stringByAppendingString:command]];
+    server.standardInput = [[NSFileHandle alloc] initWithFileDescriptor:c.fileDescriptor closeOnDealloc:NO];
+    server.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+    server.terminationHandler = ^(NSTask *t) { dispatch_async(dispatch_get_main_queue(), ^{ [c close]; }); };
+    return [server launchAndReturnError:nil];
+}
+@end
+
 // Everything the guest's kernel writes to its serial port, from the start.
 static void copy_console(NSString *path) {
     FILE *out = fopen(path.fileSystemRepresentation, "w");
@@ -410,6 +437,18 @@ static VZVirtualMachineConfiguration *configuration(NSUserDefaults *o, Mac *mac,
     graphics.scanouts = @[[[VZVirtioGraphicsScanoutConfiguration alloc] initWithWidthInPixels:[o integerForKey:@"width"] heightInPixels:[o integerForKey:@"height"]]];
     c.graphicsDevices = @[graphics];
 
+    // macOS 11 sets up the queues of a port with a name too late for this framework, and no data goes through. It is in
+    // time for this older kind of port, which VZSpiceAgentPortAttachment does not work with. So this program does its part.
+    if ([o boolForKey:@"clipboard"]) {
+        NSPipe *in = [NSPipe pipe], *out = [NSPipe pipe];
+        VZVirtioConsoleDeviceSerialPortConfiguration *port = [[VZVirtioConsoleDeviceSerialPortConfiguration alloc] init];
+        port.attachment = [[VZFileHandleSerialPortAttachment alloc] initWithFileHandleForReading:out.fileHandleForReading fileHandleForWriting:in.fileHandleForWriting];
+        c.serialPorts = @[port];
+        clipboard_in = dup(in.fileHandleForReading.fileDescriptor); clipboard_out = dup(out.fileHandleForWriting.fileDescriptor);
+    }
+
+    if ([o stringForKey:@"share"]) c.socketDevices = @[[[VZVirtioSocketDeviceConfiguration alloc] init]];
+
     VZCustomVirtioDeviceConfiguration *bridge = [[VZCustomVirtioDeviceConfiguration alloc] init];
     bridge.deviceID = 60; bridge.PCIClassID = 0xff; bridge.PCISubclassID = 0; bridge.virtioQueueCount = 4;
     bridge.provider = [[VZCustomVirtioDeviceDelegateProvider alloc] initWithDeviceQueue:queue delegate:mac];
@@ -440,6 +479,12 @@ int main(void) { @autoreleasepool {
     VZVirtualMachineConfiguration *c = configuration(o, mac, aux, queue);
     VZVirtualMachine *vm = [[VZVirtualMachine alloc] initWithConfiguration:c];
     vm.delegate = mac;
+    Folder *folder = [Folder new];
+    VZVirtioSocketListener *listener = [[VZVirtioSocketListener alloc] init];
+    if ((folder->command = [o stringForKey:@"share"])) {
+        listener.delegate = folder;
+        [(VZVirtioSocketDevice *)vm.socketDevices[0] setSocketListener:listener forPort:2049];
+    }
     mac->layer = [CALayer layer];
     t0 = now();
     [vm startWithCompletionHandler:^(NSError *e) {
@@ -480,6 +525,7 @@ int main(void) { @autoreleasepool {
 #ifdef TEST
     if (test(mac->layer, window, view)) { [app run]; return 0; }
 #endif
+    if ([o boolForKey:@"clipboard"]) share_clipboard(clipboard_in, clipboard_out);
     [window makeKeyAndOrderFront:nil];
     [app activateIgnoringOtherApps:YES];
     [app run];

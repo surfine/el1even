@@ -4,19 +4,32 @@
   bigsur create    download macOS from Apple and set up the virtual Mac
   bigsur start     start it (after "create" it starts by itself)
   bigsur update    give it the newest kernel and graphics driver, after an update of bigsur
+  bigsur stop      shut it down
+  bigsur clone     make a copy, which takes no space until the two differ
+  bigsur list      show the virtual Macs
+  bigsur exec      run a command in it
+  bigsur ip        show its network address, with --vz
+  bigsur report    write a file that helps to find a fault
   bigsur delete    remove it
+
+A virtual Mac has a name: "vm" for the usual one, "dtk" for the Developer Transition Kit, or the name that you gave
+to a copy. Without a name, the commands use "vm".
 
 "bigsur create --help" shows the options.
 """
 import argparse
+import fcntl
 import getpass
 import json
 import os
 import pathlib
 import platform
 import plistlib
+import re
 import shlex
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -35,10 +48,14 @@ import gpudriver    # noqa: E402
 import kernelcache  # noqa: E402
 import mkdisk       # noqa: E402
 import ota          # noqa: E402
+import report as reports  # noqa: E402
 import restore      # noqa: E402
 
+VERSION = "0.6.0"
 HOME = pathlib.Path.home() / "Library/Application Support/bigsur/vm"
 DTK = HOME.with_name("dtk")
+RESERVED = ("app", "app.old")     # install.sh keeps the program there
+MAC_ADDRESS = "52:54:0:12:34:56"  # as in src/vz/main.m, without leading zeros
 # The apps that start the virtual Macs in these folders, and the options of "bigsur start" for them
 APPS = {HOME: ("Big Sur.app", ""), DTK: ("Developer Transition Kit.app", " --dtk")}
 BOOT_ARGS = "-nobsdmgroot -arm64e_preview_abi tlto_us=1000000"
@@ -61,17 +78,70 @@ def check_mac():
         sys.exit("this Mac cannot run virtual machines (kern.hv_support is 0).")
 
 
+def folder(name):
+    """The folder of the virtual Mac with this name. A path works too."""
+    if "/" in name:
+        return pathlib.Path(name).expanduser().resolve()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}", name) or name.lower() in RESERVED:
+        sys.exit(f"{name!r} cannot be a name. Use letters, digits, -, _ and dots, at most 40.")
+    return HOME.with_name(name)
+
+
+def option(vm):
+    """How to say in a command that it is about this virtual Mac."""
+    return "" if vm == HOME else " " + (vm.name if vm.parent == HOME.parent else shlex.quote(str(vm)))
+
+
+def load(vm):
+    if not (vm / "settings.json").exists():
+        sys.exit(f"there is no virtual Mac in {vm}. Make one with: bigsur create{' --dtk FILE' if vm == DTK else ''}")
+    return json.loads((vm / "settings.json").read_text())
+
+
+def save(vm, settings):
+    (vm / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
+
+
+def program(pid):
+    name = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True).stdout
+    return name.strip().rsplit("/", 1)[-1]
+
+
 def busy(vm):
     """The virtual Mac's process number while it runs."""
     try:
         pid = int((vm / "pid").read_text())
-        name = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True).stdout
-        return pid if name.strip().rsplit("/", 1)[-1] in ("qemu-system-aarch64", "bigsur-vz") else None
+        return pid if program(pid) in ("qemu-system-aarch64", "bigsur-vz") else None
     except (OSError, ValueError):
         return None
 
 
-def qemu(vm, settings, boot_args, display):
+def disk_free(vm):
+    """Wait until nothing holds the disk. A process of Virtualization.framework writes the last data to it, and can live a
+    little longer than bigsur-vz. A start in that time fails."""
+    end = time.time() + 30
+    with open(vm / "disk.img", "rb") as disk:
+        while True:
+            try:
+                return fcntl.flock(disk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if time.time() > end:
+                    sys.exit(f"another program uses {vm / 'disk.img'}. Try again when it is done.")
+                time.sleep(0.1)
+            except OSError:         # a file system without locks
+                return
+
+
+def share_command(settings):
+    """The server for the shared folder. QEMU and bigsur-vz start one for each connection, with the connection as its
+    standard input. No port of this Mac is open."""
+    server, shared = os.path.realpath(ROOT / "bin/bigsur-share"), os.path.realpath(settings["share"])
+    command = ["/usr/bin/sandbox-exec", "-D", f"PROGRAM={server}", "-D", f"FOLDER={shared}",
+               "-f", str(ROOT / "share/folder.sb"), server, "-D", shared]
+    return shlex.join(command + (["-R"] if settings.get("read_only") else []))
+
+
+def qemu(vm, settings, boot_args, display, port=None):
     config = vm / "firmware.cpio"
     config.write_bytes(firmware.config(boot_args))
     # In QEMU's options a comma inside a value is written twice.
@@ -82,6 +152,15 @@ def qemu(vm, settings, boot_args, display):
     early = "on" if sysctl("hw.memsize") >= 16 << 30 else "off"
     name, isa = ("Developer Transition Kit", ",isa=a12z") if "dtk" in settings else ("macOS Big Sur", "")
     network = "user,id=n0,ipv6=off" + (",restrict=on" if settings.get("dtk") in dtk.INTERNAL else "")
+    if port:
+        network += f",hostfwd=tcp:127.0.0.1:{port}-:22"
+    # In the virtual Mac, guest/share.sh mounts the folder and starts the program for the clipboard.
+    if "share" in settings:
+        network += ",guestfwd=tcp:10.0.2.100:2049-cmd:" + share_command(settings).replace(",", ",,")
+    more = []
+    if settings.get("clipboard") and display != "none":
+        more += ["-device", "virtio-serial-pci", "-chardev", "qemu-vdagent,id=clipboard,name=vdagent,clipboard=on,mouse=off",
+                 "-device", "virtserialport,chardev=clipboard,name=com.redhat.spice.0"]
     return [str(ROOT / "bin/qemu-system-aarch64"), "-name", name,
             "-accel", f"hvf,kernel-irqchip=on{isa}", "-M", f"vmapple,uuid={bootpolicy.ECID:#x},tablet=usb-tablet,memory-backend=ram",
             "-object", f"memory-backend-ram,id=ram,size={settings['memory']}M,prealloc={early}",
@@ -96,7 +175,7 @@ def qemu(vm, settings, boot_args, display):
             "-netdev", network,
             "-device", "virtio-net-pci,netdev=n0,romfile=,ctrl_vq=on,ctrl_rx=on",
             "-audiodev", "coreaudio,id=sound", "-device", "usb-audio,audiodev=sound,buffer=24576",
-            "-display", display, "-serial", f"file:{path('console.log')}", "-monitor", "none"]
+            "-display", display, "-serial", f"file:{path('console.log')}", "-monitor", "none", *more]
 
 
 def vz(vm, settings, boot_args):
@@ -108,7 +187,9 @@ def vz(vm, settings, boot_args):
     if done.returncode:
         sys.exit("the virtual Mac did not start: " + (done.stderr.strip().splitlines() or ["no message"])[-1])
     return [str(ROOT / "bin/bigsur-vz"), "-image", str(image), "-disk", str(vm / "disk.img"), "-aux", str(vm / "nvram"),
-            "-memory", memory, "-cpus", cpus, "-console", str(vm / "console.log")]
+            "-memory", memory, "-cpus", cpus, "-console", str(vm / "console.log"),
+            "-clipboard", "YES" if settings.get("clipboard") else "NO",
+            *(["-share", share_command(settings)] if "share" in settings else [])]
 
 
 def boot_args(settings):
@@ -249,16 +330,38 @@ def set_up(vm, settings):
         pass
     text = log.read_bytes().replace(b"\0", b"").decode(errors="replace") if log.exists() else ""
     result = [line for line in text.splitlines() if line.startswith("vmsetup: ")]
+    account_name = [line.split()[1] for line in text.splitlines() if line.startswith("vmaccount: ")]
     if result != ["vmsetup: done"]:
         sys.exit(f"the setup did not finish: {result[-1] if result else 'macOS did not start'}\n"
                  f"The log is in {log}. Run the same command to try again; it does not download again.")
+    return account_name[-1] if account_name else None
+
+
+def check_ssh(build):
+    if build and build != "20D91":
+        sys.exit(f"--ssh does not work with {dtk.SYSTEMS[build][0]}. It needs 11.2.3 or 11.7.11.")
+
+
+def ssh_files(vm, on):
+    """The files for guest/ssh.sh. The key is new each time."""
+    for f in ("ssh-key", "ssh-key.pub", "known_hosts"):
+        (vm / f).unlink(missing_ok=True)
+    if on:
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "bigsur", "-f", vm / "ssh-key"], check=True)
+    return {"ssh.sh": (ROOT / "guest/ssh.sh").read_bytes(), "ssh-key": (vm / "ssh-key.pub").read_bytes() if on else b""}
+
+
+def share_files():
+    """The files for guest/share.sh."""
+    return {"share.sh": (ROOT / "guest/share.sh").read_bytes(), "clipboard": (ROOT / "share/clipboard").read_bytes(),
+            "relay": (ROOT / "share/relay").read_bytes()}
 
 
 def create(args):
     check_mac()
     vm = args.dir
     if (vm / "settings.json").exists():
-        sys.exit(f"there is a virtual Mac in {vm} already. Start it with: bigsur start{' --dtk' if vm == DTK else ''}")
+        sys.exit(f"there is a virtual Mac in {vm} already. Start it with: bigsur start{option(vm)}")
     cores = sysctl("hw.perflevel0.logicalcpu") or sysctl("hw.logicalcpu")
     ram = sysctl("hw.memsize") >> 20
     settings = {"cpus": args.cpus or max(2, min(cores, 8)),
@@ -269,6 +372,8 @@ def create(args):
     if args.dtk:
         source = dtk.open_source(args.dtk)
         settings["dtk"] = source.build
+        if args.ssh:
+            check_ssh(source.build)
         if args.cpus is not None and not 2 <= args.cpus <= dtk.CORES:
             sys.exit(f"--cpus must be between 2 and {dtk.CORES} with --dtk.")
     internal = source and source.build in dtk.INTERNAL      # the files of these are not compressed
@@ -320,12 +425,16 @@ def create(args):
             dtk.install(disk, vm / "drivers.dmg", source.build)
         else:
             gpudriver.install(disk)
+        mkdisk.add_script(disk, "setup.sh", share_files() | (ssh_files(vm, True) if args.ssh else {}))
         firmware.write_nvram(vm / "nvram")
         os.replace(disk, vm / "disk.img")
 
     say("Setting up macOS (about a minute)")
-    set_up(vm, settings)
-    (vm / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
+    user = set_up(vm, settings)
+    if args.ssh:
+        settings["ssh"] = user
+    settings["can_share"] = True
+    save(vm, settings)
     if not args.keep_download:
         shutil.rmtree(download)
     make_app(vm)
@@ -337,23 +446,38 @@ def create(args):
 def start(args):
     check_mac()
     vm = args.dir
-    if not (vm / "settings.json").exists():
-        sys.exit("there is no virtual Mac yet. Make one with: bigsur create")
+    settings = load(vm)
     if busy(vm):
         sys.exit("it is running already.")
-    settings = json.loads((vm / "settings.json").read_text())
     if args.vz and "dtk" in settings:
         sys.exit("the Developer Transition Kit needs QEMU; leave --vz out.")
+    if "share" in settings and not os.path.isdir(settings["share"]):
+        sys.exit(f"the shared folder {settings['share']} is not there. To start without it, run: "
+                 f"bigsur set{option(vm)} --no-share")
+    if args.vz and args.no_graphics:
+        sys.exit("--no-graphics needs QEMU; leave --vz out.")
+    if args.vz and subprocess.run(["pgrep", "-x", "bigsur-vz"], capture_output=True).returncode == 0:
+        sys.exit("another virtual Mac runs with --vz. Both would have the same network address, so stop that one first.")
+    port = None
+    if settings.get("ssh") and not args.vz:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
     words = ("serial=3 -v " if args.verbose else "") + boot_args(settings)
-    command = vz(vm, settings, words) if args.vz else qemu(vm, settings, words, "cocoa")
+    command = vz(vm, settings, words) if args.vz else qemu(vm, settings, words, "none" if args.no_graphics else "cocoa", port)
     log_file = vm / ("vz.log" if args.vz else "qemu.log")
+    disk_free(vm)
     with open(log_file, "wb") as log:
         p = subprocess.Popen(command, stdin=subprocess.DEVNULL,
                              stdout=log, stderr=log, start_new_session=True)
+    (vm / "port").write_text(str(port or ""))
     (vm / "pid").write_text(str(p.pid))
     time.sleep(2)
     if p.poll() is not None:
         sys.exit("the virtual Mac did not start:\n" + log_file.read_text(errors="replace")[-2000:])
+    if args.no_graphics:
+        say(f"Started without a window. To stop it: bigsur stop{option(vm)}")
+        return
     say("Started. macOS appears in its own window. To stop it, choose Shut Down from its Apple menu.")
     app = app_of(vm)
     if app and app.exists():
@@ -362,12 +486,12 @@ def start(args):
 
 def update(args):
     vm = args.dir
-    if not (vm / "settings.json").exists():
-        sys.exit("there is no virtual Mac yet. Make one with: bigsur create")
+    settings = load(vm)
     if busy(vm):
         sys.exit("shut the virtual Mac down first.")
-    settings = json.loads((vm / "settings.json").read_text())
     build = settings.get("dtk")
+    if args.ssh:
+        check_ssh(build)
     say("Linking the kernel")
     if build:
         mkdisk.replace_kernel(vm / "disk.img", lambda _, out: link_from(vm / "drivers.dmg", out))
@@ -379,10 +503,192 @@ def update(args):
         gpudriver.install(vm / "disk.img")
     mkdisk.add_hardware_volume(vm / "disk.img")
     say("Preparing macOS for Rosetta")
-    mkdisk.add_script(vm / "disk.img", "update.sh")
-    set_up(vm, settings)
+    mkdisk.add_script(vm / "disk.img", "update.sh", share_files() | ({} if args.ssh is None else ssh_files(vm, args.ssh)))
+    user = set_up(vm, settings)
+    if args.ssh is not None:
+        settings.pop("ssh", None)
+        if args.ssh:
+            settings["ssh"] = user
+    settings["can_share"] = True
+    save(vm, settings)
     make_app(vm)
     say("Done.")
+
+
+def change(args):
+    """Settings that count from the next start."""
+    vm = args.dir
+    settings = load(vm)
+    if (args.share or args.clipboard) and not settings.get("can_share"):
+        sys.exit(f"this virtual Mac cannot share yet. Shut it down and run: bigsur update{option(vm)}")
+    if args.read_only and not args.share:
+        sys.exit("--read-only needs --share.")
+    if args.share:
+        shared = pathlib.Path(args.share).expanduser().resolve()
+        if not shared.is_dir():
+            sys.exit(f"{shared} is not a folder.")
+        if shared == pathlib.Path("/"):
+            sys.exit("share a folder, not the whole disk.")
+        settings |= {"share": str(shared), "read_only": args.read_only}
+    if args.no_share:
+        settings.pop("share", None)
+        settings.pop("read_only", None)
+    if args.clipboard is not None:
+        settings["clipboard"] = args.clipboard
+    save(vm, settings)
+    print("Shared folder:   ", settings.get("share", "none") + (" (read only)" if settings.get("read_only") else ""))
+    print("Shared clipboard:", "on" if settings.get("clipboard") else "off")
+    if busy(vm) and (args.share or args.no_share or args.clipboard is not None):
+        print("This counts from the next start of the virtual Mac.")
+
+
+def lease(vm):
+    """The address that macOS gave to the virtual Mac on Virtualization.framework, once it has asked for one since it
+    started. A connection before that fails, and after a few of those macOS does not try the address again for a while."""
+    leases = pathlib.Path("/var/db/dhcpd_leases")
+    try:
+        if leases.stat().st_mtime < (vm / "pid").stat().st_mtime:
+            return None
+        text = leases.read_text()
+    except OSError:
+        return None
+    for entry in text.split("}"):
+        if f"hw_address=1,{MAC_ADDRESS}\n" in entry:
+            return re.search(r"ip_address=(\S+)", entry)[1]
+    return None
+
+
+def ssh(vm, *options, user):
+    """The start of a command that logs in to a running virtual Mac."""
+    settings, pid = load(vm), busy(vm)
+    if not settings.get("ssh"):
+        sys.exit(f"this needs Remote Login. Shut the virtual Mac down and run: bigsur update{option(vm)} --ssh")
+    if not pid:
+        sys.exit(f"the virtual Mac is off. Start it with: bigsur start{option(vm)}")
+    if program(pid) == "bigsur-vz":
+        host, port = lease(vm), "22"
+        if not host:
+            sys.exit("the virtual Mac has no network address yet. Try again in a moment.")
+    else:
+        host, port = "127.0.0.1", (vm / "port").read_text()
+        if not port:
+            sys.exit("the virtual Mac started before Remote Login was on. Shut it down and start it again.")
+    # In a configuration of ssh, a path with spaces needs quotes, also in -o.
+    return ["ssh", "-F", "/dev/null", "-i", str(vm / "ssh-key"), "-p", port, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+            "-o", f'UserKnownHostsFile="{vm / "known_hosts"}"', "-o", "HostKeyAlias=bigsur",
+            "-o", "StrictHostKeyChecking=accept-new", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=5", *options,
+            f"{user or settings['ssh']}@{host}"]
+
+
+def execute(args):
+    vm, words = args.dir, args.words[1:] if args.words[:1] == ["--"] else args.words
+    if not words:
+        sys.exit("give a command, for example: bigsur exec vm sw_vers")
+    options = ([] if args.i or args.t else ["-n"]) + (["-t"] if args.t else [])
+    end = time.time() + args.wait
+    while args.wait and (program(busy(vm)) == "bigsur-vz" and not lease(vm) or
+                         subprocess.run([*ssh(vm, "-n", user=None), "true"], capture_output=True).returncode):
+        if time.time() > end:
+            sys.exit(f"the virtual Mac did not answer within {args.wait} seconds.")
+        time.sleep(1)
+    sys.exit(subprocess.run([*ssh(vm, *options, user=None), shlex.join(words)]).returncode)
+
+
+def ip(args):
+    pid = busy(args.dir)
+    load(args.dir)
+    if not pid:
+        sys.exit("the virtual Mac is off.")
+    if program(pid) != "bigsur-vz":
+        sys.exit("only a virtual Mac that runs with --vz has an address that this Mac can reach. "
+                 "On QEMU, use bigsur exec.")
+    address = lease(args.dir)
+    if not address:
+        sys.exit("the virtual Mac has no network address yet. Try again in a moment.")
+    print(address)
+
+
+def stop(args):
+    vm = args.dir
+    settings, pid = load(vm), busy(vm)
+    if not pid:
+        sys.exit("the virtual Mac is off already.")
+    if args.force:
+        os.kill(pid, signal.SIGTERM)
+    elif not settings.get("ssh"):
+        sys.exit("choose Shut Down from its Apple menu. To let bigsur do it, run once while it is off: "
+                 f"bigsur update{option(vm)} --ssh\n--force stops it at once, as if you pull the plug.")
+    else:
+        done = subprocess.run(ssh(vm, "-n", user="root"), capture_output=True, text=True)
+        if done.returncode == 255 and "closed" not in done.stderr:
+            sys.exit(f"the virtual Mac did not answer: {done.stderr.strip()}\n"
+                     "Try again if it is still starting. --force stops it at once, as if you pull the plug.")
+    end = time.time() + (5 if args.force else args.timeout)
+    while busy(vm):
+        if time.time() > end:
+            if not args.force:
+                sys.exit(f"it is still running after {args.timeout} seconds. An app may ask to save something. "
+                         "--force stops it at once, as if you pull the plug.")
+            os.kill(pid, signal.SIGKILL)
+        time.sleep(0.2)
+    disk_free(vm)
+    say("Stopped.")
+
+
+def clone(args):
+    old, new = folder(args.source), folder(args.new)
+    load(old)
+    if busy(old):
+        sys.exit("shut the virtual Mac down first.")
+    if new.exists() and any(new.iterdir()):
+        sys.exit(f"there is something in {new} already.")
+    files = [f for f in ("disk.img", "drivers.dmg", "nvram", "ssh-key", "ssh-key.pub", "known_hosts", "settings.json")
+             if (old / f).exists()]
+    new.parent.mkdir(parents=True, exist_ok=True)
+    used = sum((old / f).stat().st_blocks * 512 for f in files)
+    if old.stat().st_dev != new.parent.stat().st_dev and shutil.disk_usage(new.parent).free < used + 5 * GB:
+        sys.exit(f"a copy on another disk needs {used // GB + 5} GB of free space there.")
+    with tempfile.TemporaryDirectory(dir=new.parent, prefix=".clone-") as tmp:
+        for f in files:
+            mkdisk.run("cp", "-c", "-p", old / f, pathlib.Path(tmp) / f)
+        new.mkdir(exist_ok=True)
+        for f in files:         # settings.json is the last, so an unfinished copy does not count as a virtual Mac
+            os.rename(pathlib.Path(tmp) / f, new / f)
+    say(f"Ready. Start it with: bigsur start{option(new)}")
+
+
+def list_all(args):
+    rows = []
+    for vm in sorted(HOME.parent.iterdir()) if HOME.parent.exists() else []:
+        if vm.name in RESERVED or not (vm / "settings.json").exists() or not (vm / "disk.img").exists():
+            continue
+        disk, build = (vm / "disk.img").stat(), json.loads((vm / "settings.json").read_text()).get("dtk")
+        rows.append({"Name": vm.name, "System": dtk.SYSTEMS[build][0] if build else "macOS 11.7.11",
+                     "Disk": disk.st_size // GB, "Size": disk.st_blocks * 512 // GB,
+                     "State": "running" if busy(vm) else "stopped"})
+    if args.quiet:
+        print(*(r["Name"] for r in rows), sep="\n", end="\n" if rows else "")
+    elif args.format == "json":
+        print(json.dumps(rows, indent=2))
+    else:
+        table = [["Name", "System", "Disk (GB)", "Used (GB)", "State"]] + [[str(v) for v in r.values()] for r in rows]
+        widths = [max(map(len, column)) for column in zip(*table)]
+        for row in table:
+            print("  ".join(v.ljust(w) for v, w in zip(row, widths)).rstrip())
+
+
+def report(args):
+    vm = args.dir
+    text = reports.make(vm, busy(vm), VERSION)
+    if args.print:
+        print(text, end="")
+        return
+    file = (vm if vm.exists() else pathlib.Path.home()) / "bigsur-report.txt"
+    file.write_text(text)
+    say(f"The report is in {file}")
+    print("    Names and serial numbers of this Mac are left out, as far as bigsur can tell. Read it before you share it.")
+    if sys.stdout.isatty():
+        subprocess.run(["open", "-R", file])
 
 
 def delete(args):
@@ -394,9 +700,12 @@ def delete(args):
     if input(f"Delete the virtual Mac in {vm} and all its files for good? Type yes: ").strip() != "yes":
         sys.exit("nothing was deleted.")
     for f in ("disk.img", "drivers.dmg", "nvram", "firmware.cpio", "console.log", "qemu.log", "vz.img", "vz.log",
-              "pid", "settings.json"):
+              "pid", "bigsur-report.txt",
+              "port", "ssh-key", "ssh-key.pub", "known_hosts", "settings.json"):
         (vm / f).unlink(missing_ok=True)
     shutil.rmtree(vm / "download", ignore_errors=True)
+    if not any(f for f in vm.iterdir() if f.name != ".DS_Store"):
+        shutil.rmtree(vm)
     if app_of(vm):
         shutil.rmtree(app_of(vm), ignore_errors=True)
     say("Deleted.")
@@ -405,10 +714,27 @@ def delete(args):
 def main():
     ap = argparse.ArgumentParser(prog="bigsur", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = ap.add_subparsers(dest="command", metavar="create | start | update | delete", required=True)
-    for f in (create, start, update, delete):
-        p = sub.add_parser(f.__name__)
+    ap.add_argument("--version", action="version", version=f"bigsur {VERSION}")
+    sub = ap.add_subparsers(dest="command", metavar="command", required=True)
+    p = sub.add_parser("list", help="show the virtual Macs")
+    p.set_defaults(run=list_all)
+    p.add_argument("--format", choices=("text", "json"), default="text")
+    p.add_argument("-q", "--quiet", action="store_true", help="only the names")
+    p = sub.add_parser("clone", help="make a copy")
+    p.set_defaults(run=clone)
+    p.add_argument("source", help="name of the virtual Mac")
+    p.add_argument("new", help="name of the copy")
+    p = sub.add_parser("exec", help="run a command", usage="bigsur exec [-i] [-t] [--wait SECONDS] name command ...")
+    p.set_defaults(run=execute)
+    p.add_argument("-i", action="store_true", help="give the command the standard input of this one")
+    p.add_argument("-t", action="store_true", help="give the command a terminal")
+    p.add_argument("--wait", type=int, default=0, metavar="SECONDS", help="wait until macOS has started, at most this long")
+    p.add_argument("name", help="name of the virtual Mac")
+    p.add_argument("words", nargs=argparse.REMAINDER, metavar="command")
+    for f in (create, start, stop, change, update, ip, report, delete):
+        p = sub.add_parser("set" if f is change else f.__name__)
         p.set_defaults(run=f)
+        p.add_argument("name", nargs="?", help="name of the virtual Mac")
         if f is create:
             p.add_argument("--dtk", metavar="FILE", help="make a Developer Transition Kit (A12Z) instead: the restore file "
                            "of macOS 11.0 beta 1 (20A5299w) or 11.2.3 (20D91), on this Mac or its address at Apple, or a "
@@ -417,8 +743,24 @@ def main():
             p.add_argument("--dtk", action="store_true", help="the Developer Transition Kit instead of the usual virtual Mac")
         p.add_argument("--dir", type=lambda s: pathlib.Path(s).expanduser().resolve(),
                        help=f"folder of the virtual Mac (default: {HOME}, or {DTK} with --dtk)")
+        if f in (create, update):
+            p.add_argument("--ssh", action=argparse.BooleanOptionalAction,
+                           help="turn on Remote Login for a key on this Mac, for exec and stop")
+        if f is change:
+            group = p.add_mutually_exclusive_group()
+            group.add_argument("--share", metavar="FOLDER", help="show this folder in the virtual Mac, in /Volumes/Shared")
+            group.add_argument("--no-share", action="store_true", help="share no folder")
+            p.add_argument("--read-only", action="store_true", help="the virtual Mac cannot change what is in the folder")
+            p.add_argument("--clipboard", action=argparse.BooleanOptionalAction,
+                           help="text that you copy on one Mac can be pasted on the other")
+        if f is stop:
+            p.add_argument("--timeout", type=int, default=60, metavar="SECONDS", help="how long to wait (default: 60)")
+            p.add_argument("--force", action="store_true", help="stop it at once, as if you pull the plug")
         if f in (create, start):
+            p.add_argument("--no-graphics", action="store_true", help="show no window")
             p.add_argument("--verbose", action="store_true", help="show macOS's start messages in console.log")
+        if f is report:
+            p.add_argument("--print", action="store_true", help="show the report here instead of writing a file")
         if f is start:
             p.add_argument("--vz", action="store_true",
                            help="run it on Apple's Virtualization.framework this time instead of on QEMU (experimental)")
@@ -435,7 +777,11 @@ def main():
             p.add_argument("--keep-download", action="store_true", help="keep Apple's files after the setup")
             p.add_argument("--no-start", action="store_true", help="do not start the virtual Mac")
     args = ap.parse_args()
-    args.dir = args.dir or (DTK if args.dtk else HOME)
+    if args.run not in (list_all, clone):
+        chosen = [getattr(args, k, None) for k in ("dir", "name")]
+        if all(chosen):
+            sys.exit("give a name or --dir, not both.")
+        args.dir = chosen[0] or (folder(chosen[1]) if chosen[1] else DTK if getattr(args, "dtk", None) else HOME)
     try:
         args.run(args)
     except KeyboardInterrupt:

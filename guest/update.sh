@@ -1,6 +1,7 @@
 #!/bin/sh
 # Runs in place of setup.sh in a virtual Mac that is in use already, for "bigsur update".
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/libexec
+here=/System/Volumes/Preboot/VMSetup
 data=/System/Volumes/Data
 template=/System/Library/Templates/Data
 
@@ -31,5 +32,7 @@ fi
 global=$data/Library/Preferences/.GlobalPreferences.plist
 PlistBuddy -c "Add :CAEnableIOSurfaceCompression bool false" $global >/dev/null 2>&1
 chown 0:0 $global && chmod 644 $global
-rm -rf /System/Volumes/Preboot/VMSetup
+[ ! -f $here/share.sh ] || . $here/share.sh
+[ ! -f $here/ssh.sh ] || . $here/ssh.sh
+rm -rf $here
 finish "done"

@@ -1845,10 +1845,10 @@ index 0000000..46a30e8
 +#endif
 diff --git a/target/arm/hvf/isa-filter.c b/target/arm/hvf/isa-filter.c
 new file mode 100644
-index 0000000..0000001
+index 0000000..f947e38
 --- /dev/null
 +++ b/target/arm/hvf/isa-filter.c
-@@ -0,0 +1,516 @@
+@@ -0,0 +1,525 @@
 +/*
 + * Show the guest an older processor: -accel hvf,isa=a12z
 + *
@@ -1968,9 +1968,15 @@ index 0000000..0000001
 +/*
 + * Tables and texts between functions often look like one of the instructions.
 + * Code has other code directly before or after it. A few of its instructions
-+ * look like text too, but not nearly all.
++ * look like text too, but not nearly all. A function of a few instructions can
++ * have tables on both sides, but a return comes soon after the instruction.
 + */
 +#define NEAR 8
++
++static bool is_return(uint32_t w)
++{
++    return w == 0xd65f03c0 || w == 0xd65f0bff || w == 0xd65f0fff;
++}
 +
 +static bool is_newer_code(const uint32_t *mem, size_t k, size_t n)
 +{
@@ -1987,6 +1993,9 @@ index 0000000..0000001
 +        }
 +        if (k + i < n) {
 +            after = after && !is_odd(mem[k + i]);
++            if (after && is_return(mem[k + i])) {
++                return true;
++            }
 +            text_after += is_text(mem[k + i]);
 +        }
 +    }

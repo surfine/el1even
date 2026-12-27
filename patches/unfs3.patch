@@ -1,0 +1,278 @@
+diff --git a/Config/exports.h b/Config/exports.h
+index 932cde9..5c9cba1 100644
+--- a/Config/exports.h
++++ b/Config/exports.h
+@@ -29,6 +29,7 @@ extern uint32   export_password_hash;
+ extern unsigned char password[PASSWORD_MAXLEN+1];
+ 
+ int		exports_parse(void);
++int		exports_folder(const char *path, int rw);
+ int		exports_options(const char *path, struct svc_req *rqstp, char **password, uint32 *fsid);
+ int             export_point(const char *path);
+ char            *export_point_from_fsid(uint32 fsid);
+diff --git a/Config/exports.y b/Config/exports.y
+index 4378884..1c4cea8 100644
+--- a/Config/exports.y
++++ b/Config/exports.y
+@@ -624,6 +624,16 @@ static void clear_cur(void)
+ /*
+  * parse an exports file
+  */
++int exports_folder(const char *path, int rw)
++{
++	clear_cur();
++	cur_host.options = OPT_INSECURE | (rw ? OPT_RW : 0);
++	add_item(path);
++	export_list = e_list;
++	exports_nfslist = ne_list;
++	return !e_error;
++}
++
+ int exports_parse(void)
+ {
+ 	FILE *efile;
+diff --git a/attr.c b/attr.c
+index 6253e84..273633c 100644
+--- a/attr.c
++++ b/attr.c
+@@ -157,6 +157,13 @@ post_op_attr get_post_buf(backend_statstruct buf, struct svc_req * req)
+ 	    req_gid = auth->aup_gid;
+ 	}
+ 
++	/* The client keeps attributes for all its users, so every request needs
++	   the same answer: the first user of a Mac. */
++	if (opt_folder) {
++	    req_uid = 501;
++	    req_gid = 20;
++	}
++
+ 	if ((buf.st_uid == ruid) || (ruid == 0))
+ 	    result.post_op_attr_u.attributes.uid = req_uid;
+ 	else
+diff --git a/daemon.c b/daemon.c
+index 046c540..fa74222 100644
+--- a/daemon.c
++++ b/daemon.c
+@@ -78,6 +78,8 @@ int opt_testconfig = FALSE;
+ struct in_addr opt_bind_addr;
+ int opt_readable_executables = FALSE;
+ char *opt_pid_file = NULL;
++char *opt_folder = NULL;		/* serve this folder on standard input */
++int opt_folder_rw = TRUE;
+ 
+ /* Register with portmapper? */
+ int opt_portmapper = TRUE;
+@@ -206,7 +208,7 @@ static void parse_options(int argc, char **argv)
+ {
+ 
+     int opt = 0;
+-    char *optstring = "bcC:de:hl:m:n:prstTuwi:";
++    char *optstring = "bcC:dD:e:hl:m:n:prRstTuwi:";
+ 
+     while (opt != -1) {
+ 	opt = getopt(argc, argv, optstring);
+@@ -226,6 +228,18 @@ static void parse_options(int argc, char **argv)
+ 		printf(UNFS_NAME);
+ 		opt_detach = FALSE;
+ 		break;
++	    case 'D':
++		opt_folder = realpath(optarg, NULL);
++		if (!opt_folder) {
++		    perror(optarg);
++		    exit(1);
++		}
++		opt_singleuser = TRUE;
++		opt_portmapper = FALSE;
++		break;
++	    case 'R':
++		opt_folder_rw = FALSE;
++		break;
+ 	    case 'e':
+ #ifndef WIN32
+ 		if (optarg[0] != '/') {
+@@ -803,6 +817,8 @@ static SVCXPRT *create_tcp_transport(unsigned int port)
+ 
+ /* Run RPC service. This is our own implementation of svc_run(), which
+    allows us to handle other events as well. */
++static int folder_fd = -1;
++
+ static void unfs3_svc_run(void)
+ {
+ #ifdef HAVE_SVC_GETREQ_POLL
+@@ -814,6 +830,10 @@ static void unfs3_svc_run(void)
+ 
+     for (;;) {
+ 	fd_cache_close_inactive();
++	if (folder_fd != -1 && !FD_ISSET(folder_fd, &svc_fdset)) {
++	    fd_cache_purge();
++	    return;		       /* the client is gone */
++	}
+ 
+ #ifdef HAVE_SVC_GETREQ_POLL
+ 	r = poll(svc_pollfd, svc_max_pollfd, 2*1000);
+@@ -935,6 +955,32 @@ int main(int argc, char **argv)
+ 	openlog("unfsd", LOG_CONS | LOG_PID, LOG_DAEMON);
+     }
+ 
++#ifndef WIN32
++    /* One client, on standard input. Nothing else may write to it. */
++    if (opt_folder) {
++	int fd = dup(0), null = open("/dev/null", O_RDWR);
++
++	if (fd == -1 || null == -1)
++	    exit(1);
++	dup2(null, 0);
++	dup2(null, 1);
++	dup2(null, 2);
++	signal(SIGPIPE, SIG_IGN);
++	umask(0);
++	fh_cache_init();
++	fd_cache_init();
++	get_squash_ids();
++	tcptransp = svcfd_create(fd, 1 << 17, 1 << 17);
++	if (!tcptransp || !exports_folder(opt_folder, opt_folder_rw))
++	    exit(1);
++	register_nfs_service(NULL, tcptransp);
++	register_mount_service(NULL, tcptransp);
++	folder_fd = fd;
++	unfs3_svc_run();
++	exit(0);
++    }
++#endif
++
+     /* NFS transports */
+     if (!opt_tcponly)
+ 	udptransp = create_udp_transport(opt_nfs_port);
+diff --git a/daemon.h b/daemon.h
+index 13b20af..bde758f 100644
+--- a/daemon.h
++++ b/daemon.h
+@@ -42,7 +42,8 @@ extern int	opt_detach;
+ extern char	*opt_exports;
+ extern int	opt_cluster;
+ extern char	*opt_cluster_path;
+-extern int	opt_singleuser;
++extern int opt_singleuser;
++extern char *opt_folder;
+ extern int	opt_brute_force;
+ extern int	opt_readable_executables;
+ 
+diff --git a/fh.c b/fh.c
+index 160e552..4008ad2 100644
+--- a/fh.c
++++ b/fh.c
+@@ -39,6 +39,9 @@
+ #include "attr.h"
+ #include "backend.h"
+ #include "Config/exports.h"
++#include <sys/param.h>
++#include <sys/mount.h>
++#include <sys/fsgetpath.h>
+ 
+ /*
+  * hash function for inode numbers
+@@ -451,6 +454,29 @@ static int fh_rec(const unfs3_fh_t * fh, int pos, const char *lead,
+     }
+ }
+ 
++/*
++ * macOS finds the path of an inode itself. The answer counts only if it is in
++ * the served folder: a file can have a second name elsewhere.
++ */
++static int fh_from_inode(const unfs3_fh_t * fh, char *result)
++{
++    struct statfs fs;
++    backend_statstruct buf;
++    size_t len = strlen(opt_folder);
++
++    if (statfs(opt_folder, &fs) == -1 || (uint32) fs.f_fsid.val[0] != fh->dev
++	|| fsgetpath(result, NFS_MAXPATHLEN, &fs.f_fsid, fh->ino) <= 0
++	|| strncmp(result, opt_folder, len) != 0
++	|| (result[len] != '/' && result[len] != 0)
++	|| backend_lstat(result, &buf) == -1 || buf.st_ino != fh->ino
++	|| (uint32) buf.st_dev != fh->dev)
++	return FALSE;
++    fix_dir_times(result, &buf);
++    st_cache_valid = TRUE;
++    st_cache = buf;
++    return TRUE;
++}
++
+ /*
+  * resolve a filehandle into a path
+  */
+@@ -467,7 +493,20 @@ char *fh_decomp_raw(const unfs3_fh_t * fh)
+     if (fh->len == 0)
+ 	return "/";
+ 
+-    rec = fh_rec(fh, 0, "/", result);
++    if (opt_folder) {
++	/* Search below the served folder only */
++	char lead[NFS_MAXPATHLEN];
++	const char *p;
++	int depth = 0;
++
++	if (fh_from_inode(fh, result))
++	    return result;
++	for (p = opt_folder; *p; p++)
++	    depth += *p == '/';
++	snprintf(lead, sizeof(lead), "/%s", opt_folder);
++	rec = depth < fh->len && fh_rec(fh, depth, lead, result);
++    } else
++	rec = fh_rec(fh, 0, "/", result);
+ 
+     if (rec)
+ 	return result;
+diff --git a/mount.c b/mount.c
+index e4db8c3..ba5a084 100644
+--- a/mount.c
++++ b/mount.c
+@@ -163,6 +163,10 @@ mountres3 *mountproc_mnt_3_svc(dirpath * argp, struct svc_req * rqstp)
+ 	return &result;
+     }
+ 
++    /* The client does not know the name of the folder */
++    if (opt_folder)
++	dpath = opt_folder;
++
+     /* Check for "mount commands" */
+     if (strncmp(dpath, "@getnonce", sizeof("@getnonce") - 1) == 0) {
+ 	if (backend_gen_nonce(nonce) < 0) {
+diff --git a/nfs.c b/nfs.c
+index 8a3324b..9d0b817 100644
+--- a/nfs.c
++++ b/nfs.c
+@@ -105,6 +105,12 @@ nfsstat3 cat_name(const char *path, const char *name, char *result)
+      * resolve. Export list handling will also get very
+      * confused if we allow such filehandles.
+      */
++    if (opt_folder && strcmp(name, "..") == 0 && strcmp(path, opt_folder) == 0) {
++	/* nothing above the served folder */
++	strcpy(result, path);
++	return NFS3_OK;
++    }
++
+     if (strcmp(name, "..") == 0) {
+ 	last = strrchr(path, '/');
+ 	if (!last || last == path)
+@@ -250,7 +256,8 @@ ACCESS3res *nfsproc3_access_3_svc(ACCESS3args * argp, struct svc_req * rqstp)
+     if (access(path, W_OK) != -1)
+         newaccess |= ACCESS3_MODIFY | ACCESS3_EXTEND;
+ 
+-    if (access(path, X_OK) != -1) {
++    /* The server itself may not run anything in the folder it serves */
++    if (opt_folder ? (mode & S_IXUSR) != 0 : access(path, X_OK) != -1) {
+         newaccess |= ACCESS3_EXECUTE;
+         if (opt_readable_executables)
+             newaccess |= ACCESS3_READ;
+@@ -260,6 +267,10 @@ ACCESS3res *nfsproc3_access_3_svc(ACCESS3args * argp, struct svc_req * rqstp)
+     if (get_uid(rqstp) == 0)
+ 	newaccess |= ACCESS3_READ | ACCESS3_MODIFY | ACCESS3_EXTEND;
+ 
++    /* access() follows a link; reading the link itself is always possible */
++    if (post.post_op_attr_u.attributes.type == NF3LNK)
++	newaccess |= ACCESS3_READ;
++
+     /* adjust if directory */
+     if (post.post_op_attr_u.attributes.type == NF3DIR) {
+ 	if (newaccess & (ACCESS3_READ | ACCESS3_EXECUTE))

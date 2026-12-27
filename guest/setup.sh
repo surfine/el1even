@@ -65,5 +65,7 @@ fi
 global=$data/Library/Preferences/.GlobalPreferences.plist
 PlistBuddy -c "Add :CAEnableIOSurfaceCompression bool false" $global >/dev/null 2>&1
 chown 0:0 $global && chmod 644 $global
+[ ! -f $here/share.sh ] || . $here/share.sh
+[ ! -f $here/ssh.sh ] || . $here/ssh.sh
 rm -rf $here
 finish "done"

@@ -5,3 +5,6 @@ __pycache__/
 /work/
 /share/kernel
 /share/*.dylib
+/share/clipboard
+/share/relay
+/film/work/

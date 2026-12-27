@@ -1,0 +1,235 @@
+diff --git a/hw/display/apple-gfx.m b/hw/display/apple-gfx.m
+index 8bdef0cae7..3e35b5198f 100644
+--- a/hw/display/apple-gfx.m
++++ b/hw/display/apple-gfx.m
+@@ -30,6 +30,9 @@
+ #include <dispatch/dispatch.h>
+ 
+ #import <ParavirtualizedGraphics/ParavirtualizedGraphics.h>
++#import <AVFoundation/AVFoundation.h>
++#import <CoreVideo/CoreVideo.h>
++#import <QuartzCore/QuartzCore.h>
+ 
+ static const AppleGFXDisplayMode apple_gfx_default_modes[] = {
+     { 2560, 1600, 60 }, /* the guest starts with the first one */
+@@ -50,6 +53,192 @@ static dispatch_queue_t get_background_queue(void)
+     return dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+ }
+ 
++/* ------ Screen recorder ------ */
++
++/*
++ * With EL1EVEN_RECORD=<file.mov> in the environment, the screen of the guest
++ * and its pointer go to an HEVC movie. The film has the size of the first
++ * frame. It ends when the guest changes the size of its screen.
++ */
++static AppleGFXState *rec_state;
++static unsigned rec_frames;
++
++static AVAssetWriter *rec_writer;
++static AVAssetWriterInput *rec_input;
++static AVAssetWriterInputPixelBufferAdaptor *rec_adaptor;
++static size_t rec_width, rec_height;
++static bool rec_done;
++
++static bool rec_open(size_t width, size_t height)
++{
++    NSString *path = [NSString stringWithUTF8String:getenv("EL1EVEN_RECORD")];
++    NSError *error = nil;
++
++    if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
++        error_report("screen recorder: %s exists, nothing is recorded",
++                     path.UTF8String);
++        return false;
++    }
++    rec_width = width & ~1ul;
++    rec_height = height & ~1ul;
++    rec_writer = [[AVAssetWriter alloc] initWithURL:[NSURL fileURLWithPath:path]
++                                           fileType:AVFileTypeQuickTimeMovie
++                                              error:&error];
++    if (!rec_writer) {
++        error_report("screen recorder: %s",
++                     error.localizedDescription.UTF8String);
++        return false;
++    }
++    /* Write in fragments, so that the film survives the end of QEMU. */
++    rec_writer.movieFragmentInterval = CMTimeMake(1, 1);
++    rec_input = [[AVAssetWriterInput alloc]
++        initWithMediaType:AVMediaTypeVideo
++           outputSettings:@{
++               AVVideoCodecKey: AVVideoCodecTypeHEVC,
++               AVVideoWidthKey: @(rec_width),
++               AVVideoHeightKey: @(rec_height),
++               AVVideoCompressionPropertiesKey: @{
++                   AVVideoAverageBitRateKey: @(rec_width * rec_height * 10),
++                   AVVideoMaxKeyFrameIntervalKey: @60,
++                   AVVideoAllowFrameReorderingKey: @NO
++               }
++           }];
++    rec_input.expectsMediaDataInRealTime = YES;
++    rec_adaptor = [[AVAssetWriterInputPixelBufferAdaptor alloc]
++        initWithAssetWriterInput:rec_input
++        sourcePixelBufferAttributes:@{
++            (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
++            (id)kCVPixelBufferWidthKey: @(rec_width),
++            (id)kCVPixelBufferHeightKey: @(rec_height),
++            (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
++        }];
++    [rec_writer addInput:rec_input];
++    if (![rec_writer startWriting]) {
++        error_report("screen recorder: %s",
++                     rec_writer.error.localizedDescription.UTF8String);
++        return false;
++    }
++    [rec_writer startSessionAtSourceTime:kCMTimeZero];
++    info_report("screen recorder: %zu x %zu to %s", rec_width, rec_height,
++                path.UTF8String);
++    return true;
++}
++
++static void rec_draw(CVPixelBufferRef to, IOSurfaceRef from,
++                     QEMUCursor *cursor, int x0, int y0)
++{
++    CVPixelBufferLockBaseAddress(to, 0);
++    IOSurfaceLock(from, kIOSurfaceLockReadOnly, NULL);
++    uint8_t *dst = CVPixelBufferGetBaseAddress(to);
++    const uint8_t *src = IOSurfaceGetBaseAddress(from);
++    size_t dst_row = CVPixelBufferGetBytesPerRow(to);
++    size_t src_row = IOSurfaceGetBytesPerRow(from);
++
++    for (size_t y = 0; y < rec_height; y++) {
++        memcpy(dst + y * dst_row, src + y * src_row, rec_width * 4);
++    }
++    IOSurfaceUnlock(from, kIOSurfaceLockReadOnly, NULL);
++    for (int j = 0; cursor && j < cursor->height; j++) {
++        for (int i = 0; i < cursor->width; i++) {
++            int x = x0 + i - cursor->hot_x, y = y0 + j - cursor->hot_y;
++            uint32_t p = cursor->data[j * cursor->width + i], a = p >> 24;
++
++            if (a && x >= 0 && y >= 0 && x < rec_width && y < rec_height) {
++                uint8_t *o = dst + y * dst_row + x * 4;
++                for (int k = 0; k < 3; k++) {
++                    o[k] = (((p >> (8 * k)) & 255) * a + o[k] * (255 - a)) / 255;
++                }
++            }
++        }
++    }
++    CVPixelBufferUnlockBaseAddress(to, 0);
++}
++
++static void rec_tick(void)
++{
++    static unsigned seen = -1;
++    static int last_x, last_y;
++    static bool last_show;
++    static void *last_cursor;
++    static double start, last;
++    AppleGFXState *s = rec_state;
++    CVPixelBufferRef buffer = NULL;
++    double now = CACurrentMediaTime();
++
++    if (rec_done) {
++        return;
++    }
++    bql_lock();
++    IOSurfaceRef frame = s->surface ? s->frame_surfaces[s->last_frame] : NULL;
++    int x = s->pgdisp.cursorPosition.x, y = s->pgdisp.cursorPosition.y;
++    bool show = qatomic_read(&s->cursor_show);
++    /* A still screen gets two frames a second. */
++    if (!frame || (rec_frames == seen && x == last_x && y == last_y &&
++                   show == last_show && s->cursor == last_cursor &&
++                   now - last < 0.5)) {
++        bql_unlock();
++        return;
++    }
++    seen = rec_frames;
++    last_x = x;
++    last_y = y;
++    last_show = show;
++    last_cursor = s->cursor;
++    last = now;
++    CFRetain(frame);
++    QEMUCursor *cursor = show && s->cursor ? cursor_ref(s->cursor) : NULL;
++    bql_unlock();
++
++    size_t width = IOSurfaceGetWidth(frame), height = IOSurfaceGetHeight(frame);
++    if (!rec_writer) {
++        rec_done = !rec_open(width, height);
++        start = now;
++    } else if ((width & ~1ul) != rec_width || (height & ~1ul) != rec_height) {
++        info_report("screen recorder: the size of the screen changed, "
++                    "the film ends here");
++        rec_done = true;
++        [rec_input markAsFinished];
++        [rec_writer finishWritingWithCompletionHandler:^{}];
++    }
++    if (!rec_done && rec_input.readyForMoreMediaData &&
++        rec_adaptor.pixelBufferPool &&
++        !CVPixelBufferPoolCreatePixelBuffer(NULL, rec_adaptor.pixelBufferPool,
++                                            &buffer)) {
++        rec_draw(buffer, frame, cursor, x, y);
++        [rec_adaptor appendPixelBuffer:buffer
++                  withPresentationTime:CMTimeMakeWithSeconds(now - start, 60000)];
++        CVPixelBufferRelease(buffer);
++    }
++    if (!rec_done && rec_writer.status == AVAssetWriterStatusFailed) {
++        error_report("screen recorder: %s",
++                     rec_writer.error.localizedDescription.UTF8String);
++        rec_done = true;
++    }
++    CFRelease(frame);
++    if (cursor) {
++        cursor_unref(cursor);
++    }
++}
++
++static void rec_start(AppleGFXState *s)
++{
++    if (!getenv("EL1EVEN_RECORD") || rec_state) {
++        return;
++    }
++    rec_state = s;
++    dispatch_source_t timer = dispatch_source_create(
++        DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
++        dispatch_queue_create("screen recorder", DISPATCH_QUEUE_SERIAL));
++    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0),
++                              NSEC_PER_SEC / 60, 0);
++    dispatch_source_set_event_handler(timer, ^{
++        @autoreleasepool {
++            rec_tick();
++        }
++    });
++    dispatch_resume(timer);
++}
++
+ /* ------ Rendering and frame management ------ */
+ 
+ static void apple_gfx_render_frame_completed_bh(void *opaque);
+@@ -142,6 +331,7 @@ static void apple_gfx_render_frame_completed_bh(void *opaque)
+             s->rendering_frame_height == surface_height(s->surface)) {
+             s->last_frame = (s->last_frame + 1) % APPLE_GFX_FRAMES;
+             s->surface_stale = true;
++            rec_frames++;
+             if (s->present) {
+                 s->present(s->frame_surfaces[s->last_frame]);
+             }
+@@ -634,6 +824,7 @@ bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
+     [mode_array release];
+ 
+     s->con = qemu_graphic_console_create(dev, 0, &apple_gfx_fb_ops, s);
++    rec_start(s);
+     return true;
+ }
+ 
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index 692e0fc805..701f08e140 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -149,5 +149,6 @@ system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_lcdc.c'))
+ 
+ modules += { 'hw-display': hw_display_modules }
+ 
+-pvg_local = dependency('appleframeworks', modules: ['ParavirtualizedGraphics', 'Metal', 'IOSurface', 'CoreGraphics'])
++pvg_local = dependency('appleframeworks', modules: ['ParavirtualizedGraphics', 'Metal', 'IOSurface', 'CoreGraphics',
++                                                       'AVFoundation', 'CoreMedia', 'CoreVideo', 'QuartzCore'])
+ system_ss.add(files('apple-gfx.m', 'apple-gfx-mmio.m'), pvg_local)

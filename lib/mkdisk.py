@@ -207,12 +207,14 @@ def add_hardware_volume(disk):
     apfssb.edit(disk, [("role", "Hardware", ROLES["Hardware"])])
 
 
-def add_script(disk, name):
-    """Let the next start with the boot-arg -vmsetup run guest/`name`."""
+def add_script(disk, name, files=()):
+    """Let the next start with the boot-arg -vmsetup run guest/`name`. files: more names and contents for its folder."""
     volumes = apfssb.edit(disk)
     with Attached(disk) as d, mounted(f"{d.containers[1]}s{volumes['Preboot'][1]}") as m:
         (m / "VMSetup").mkdir(exist_ok=True)
         shutil.copyfile(ROOT / "guest" / name, m / "VMSetup/setup.sh")
+        for file, content in dict(files).items():
+            (m / "VMSetup" / file).write_bytes(content)
 
 
 def replace_kernel(disk, make):

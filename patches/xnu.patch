@@ -314,10 +314,10 @@ index fdbce36..9b34f08 100644
  $(GENERATED_IMPL) : $(GENERATED_HEADERS)
  
 diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
-index 04b3faf..9cdd027 100644
+index 04b3faf..7356f3f 100644
 --- a/iokit/Kernel/IOService.cpp
 +++ b/iokit/Kernel/IOService.cpp
-@@ -953,6 +953,40 @@ IOService::detach( IOService * provider )
+@@ -953,6 +953,67 @@ IOService::detach( IOService * provider )
   * Register instance - publish it for matching
   */
  
@@ -353,23 +353,51 @@ index 04b3faf..9cdd027 100644
 +		service->setProperty("ProductID", 1ULL, 32);
 +	}
 +}
++
++/*
++ * Virtualization.framework's network device passes every multicast packet and has no command to
++ * filter them. Its driver announces the filter all the same. The network family then asks for it,
++ * and from that moment on each attempt to enable the interface fails. At startup this happens
++ * when a multicast address arrives before the interface is up.
++ */
++static void
++IOAdjustVirtualNetwork(IOService * service)
++{
++	IOService * driver = service->getProvider();
++	OSObject  * object;
++	OSNumber  * filters = NULL;
++
++	if (!vz_present() || !service->metaCast("IOEthernetInterface") ||
++	    !driver || !driver->metaCast("AppleVirtIONetwork")) {
++		return;
++	}
++	object = driver->copyProperty("IOPacketFilters");
++	if (OSDictionary * groups = OSDynamicCast(OSDictionary, object)) {
++		filters = OSDynamicCast(OSNumber, groups->getObject("IONetworkFilterGroup"));
++	}
++	if (filters) {
++		filters->setValue(0x23);        // unicast, broadcast, all multicast
++	}
++	OSSafeReleaseNULL(object);
++}
 +#endif
 +
  void
  IOService::registerService( IOOptionBits options )
  {
-@@ -974,6 +1008,10 @@ IOService::registerService( IOOptionBits options )
+@@ -974,6 +1035,11 @@ IOService::registerService( IOOptionBits options )
  		return;
  	}
  
 +#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
 +	IOAdjustVirtualHID(this);
++	IOAdjustVirtualNetwork(this);
 +#endif
 +
  	// Allow the Platform Expert to adjust this node.
  	if (gIOPlatform && (!gIOPlatform->platformAdjustService(this))) {
  		return;
-@@ -3654,6 +3692,37 @@ IOService::invokeNotifiers(OSArray * willSend[])
+@@ -3654,6 +3720,37 @@ IOService::invokeNotifiers(OSArray * willSend[])
   * called on the provider instance
   */
  
@@ -407,7 +435,7 @@ index 04b3faf..9cdd027 100644
  void
  IOService::probeCandidates( OSOrderedSet * matches )
  {
-@@ -3841,6 +3910,11 @@ IOService::probeCandidates( OSOrderedSet * matches )
+@@ -3841,6 +3938,11 @@ IOService::probeCandidates( OSOrderedSet * matches )
  				if (!symbol) {
  					continue;
  				}
@@ -419,7 +447,7 @@ index 04b3faf..9cdd027 100644
  
  				//IOLog("%s alloc (symbol %p props %p)\n", symbol->getCStringNoCopy(), IOSERVICE_OBFUSCATE(symbol), IOSERVICE_OBFUSCATE(props));
  
-@@ -4427,6 +4501,27 @@ IOService::startCandidate( IOService * service )
+@@ -4427,6 +4529,27 @@ IOService::startCandidate( IOService * service )
  		checkResources();
  		// stall for any driver resources
  		service->checkResources();

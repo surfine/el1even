@@ -8,6 +8,7 @@ A release also holds the programs below. Each keeps its own license.
 | Part | Files | License | Source |
 | --- | --- | --- | --- |
 | QEMU, changed | `bin/qemu-system-aarch64` | [GPL 2.0](qemu-GPL-2.0.txt); some files are under the other licenses named in them | [steelbrain/qemu-reims-vgpu](https://github.com/steelbrain/qemu-reims-vgpu) with `patches/qemu.patch`. Each release has the complete source as `qemu-el1even-source.tar.xz` |
+| unfs3, the server for the shared folder, changed | `bin/bigsur-share` | [BSD 3-Clause](unfs3-BSD-3-Clause.txt) | [unfs3/unfs3](https://github.com/unfs3/unfs3), tag `unfs3-0.9.23`, with `patches/unfs3.patch` |
 | XNU, Apple's kernel, changed | `share/kernel` | [APSL 2.0](xnu-APSL-2.0.txt) | [apple-oss-distributions/xnu](https://github.com/apple-oss-distributions/xnu), tag `xnu-7195.141.2`, with `patches/xnu.patch` and `patches/xnu-dtk.patch` |
 | libdispatch, part of the kernel | `share/kernel` | [Apache 2.0](libdispatch-Apache-2.0.txt) | [apple-oss-distributions/libdispatch](https://github.com/apple-oss-distributions/libdispatch), tag `libdispatch-1271.120.2` |
 | Ambrosia, the firmware | `share/ambrosia.bin` | [GPL 2.0 or later](GPL-2.0-or-later.txt) or LGPL 3.0 or later, as [its notice](ambrosia.txt) says, with [these parts](ambrosia-third-party.md) | [steelbrain/ambrosia](https://github.com/steelbrain/ambrosia), release 0.1.4 |

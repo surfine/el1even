@@ -1,0 +1,8 @@
+; What bin/bigsur-share may touch: the shared folder, and nothing else.
+(version 1)
+(deny default)
+(import "system.sb")
+(allow process-exec (literal (param "PROGRAM")))
+(allow file-read* (literal (param "PROGRAM")))
+(allow file-read-metadata)
+(allow file-read* file-write* (subpath (param "FOLDER")))

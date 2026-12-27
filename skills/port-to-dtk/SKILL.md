@@ -105,12 +105,24 @@ curl -O http://10.0.2.2:8000/Some.zip
 
 This server gives every file in its folder to any program on your Mac. Start it in a folder with nothing else in it.
 
+A virtual kit with 11.2.3 can also do this from a script. Turn on Remote Login once, while the kit is off:
+
+```bash
+bigsur update dtk --ssh
+bigsur start dtk --no-graphics
+tar cf - probe imports.txt | bigsur exec --wait 90 -i dtk tar xf -
+bigsur exec dtk ./probe imports.txt
+```
+
 Then, on the kit:
 
 1. Run `./probe imports.txt`. A line with `strong` is a function that is not there. Go back to step 4.
    A line with `moved` is harmless if you compile the program for macOS 11.
 2. Start the program from Terminal: `Some.app/Contents/MacOS/Some; echo $?`
 3. Use every feature once. A program stops only when it reaches the bad instruction.
+
+On the virtual kit, you do not have to copy the crash reports out by hand. Shut it down, and run `bigsur report --dtk --print`
+on your Mac.
 
 | Status | Meaning |
 | --- | --- |

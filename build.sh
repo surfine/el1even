@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build everything that a release holds, from source: QEMU, the kernel, the program for
 # Virtualization.framework and a small disk helper.
-# Needs Xcode, Rust (https://rustup.rs) and: brew install ninja pkgconf glib pixman libslirp dtc nettle
+# Needs Xcode, Rust (https://rustup.rs) and: brew install ninja pkgconf glib pixman libslirp dtc nettle spice-protocol
 #
 #   ./build.sh            fetch the sources, build, and put the results in bin/ and share/
 #   ./build.sh package    also make dist/el1even.tar.gz, which runs without Homebrew
@@ -14,6 +14,7 @@ realroot=$(cd "$(dirname "$0")" && pwd -P)
 : "${XNU_REPO:=https://github.com/apple-oss-distributions/xnu.git}" "${XNU_REV:=xnu-7195.141.2}"
 : "${QEMU_REPO:=https://github.com/steelbrain/qemu-reims-vgpu.git}" "${QEMU_REV:=b95dc452}"
 : "${DISPATCH_REPO:=https://github.com/apple-oss-distributions/libdispatch.git}" "${DISPATCH_REV:=libdispatch-1271.120.2}"
+: "${UNFS_REPO:=https://github.com/unfs3/unfs3.git}" "${UNFS_REV:=unfs3-0.9.23}"
 AMBROSIA=share/ambrosia.bin
 export MACOSX_DEPLOYMENT_TARGET=27.0
 jobs=$(sysctl -n hw.logicalcpu)
@@ -49,14 +50,29 @@ echo "==> QEMU"
 fetch qemu "$QEMU_REPO" "$QEMU_REV" patches/qemu.patch
 brew=$(brew --prefix)/opt
 mkdir -p work/qemu-build
+options=(--target-list=aarch64-softmmu --without-default-features
+    --enable-hvf --enable-cocoa --enable-coreaudio --enable-slirp --enable-pixman --enable-nettle --enable-hmp
+    --enable-spice-protocol --enable-fdt=system
+    --disable-werror --disable-docs --disable-tools --disable-debug-info)
+[ "$(cat work/qemu-build/options 2>/dev/null)" = "${options[*]}" ] || rm -f work/qemu-build/build.ninja
 (cd "$work/qemu-build"
- [ -f build.ninja ] || ../qemu/configure --target-list=aarch64-softmmu --without-default-features \
-     --enable-hvf --enable-cocoa --enable-coreaudio --enable-slirp --enable-pixman --enable-nettle --enable-hmp \
-     --enable-fdt=system --extra-cflags="-I$brew/dtc/include" --extra-ldflags="-L$brew/dtc/lib" \
-     --disable-werror --disable-docs --disable-tools --disable-debug-info > configure.log
+ [ -f build.ninja ] || ../qemu/configure "${options[@]}" \
+     --extra-cflags="-I$brew/dtc/include" --extra-ldflags="-L$brew/dtc/lib" > configure.log
+ echo "${options[*]}" > options
  ninja -j"$jobs" qemu-system-aarch64)
 rm -f bin/qemu-system-aarch64     # overwriting a signed program in place breaks it
 cp work/qemu-build/qemu-system-aarch64 bin/
+
+echo "==> Shared folder"
+fetch unfs3 "$UNFS_REPO" "$UNFS_REV" patches/unfs3.patch
+(cd work/unfs3
+ cp ../../support/unfs3.h config.h
+ (cd Config && yacc -d exports.y && lex exports.l)
+ xcrun clang -O2 -std=gnu11 -w -include config.h -I. -IConfig -o ../bigsur-share \
+     attr.c daemon.c error.c fd_cache.c fh.c fh_cache.c locate.c md5.c mount.c nfs.c password.c readdir.c user.c xdr.c \
+     Config/y.tab.c Config/lex.yy.c -ll)
+rm -f bin/bigsur-share
+cp work/bigsur-share bin/
 
 echo "==> Kernel"
 fetch xnu "$XNU_REPO" "$XNU_REV" patches/xnu.patch patches/xnu-dtk.patch
@@ -123,6 +139,9 @@ xcrun clang "${for_kit[@]}" -fobjc-arc -Wl,-no_warn_inits -dynamiclib \
 compiler=libAppleParavirtCompilerPluginIOGPUFamily.dylib
 xcrun clang -arch arm64e -mmacosx-version-min=11.0 -dynamiclib -x c /dev/null -o share/$compiler \
     -Wl,-reexport_library,src/dtk/compiler.tbd -install_name $plugin/$compiler
+echo "==> Programs for sharing"
+xcrun clang -arch arm64 -mmacosx-version-min=11.0 -fobjc-arc -Os -Wall -framework AppKit -o share/clipboard src/guest/clipboard.m
+xcrun clang -arch arm64 -mmacosx-version-min=11.0 -Os -Wall -o share/relay src/guest/relay.c
 echo "==> Disk helper"
 xcrun clang -Os -Wall -framework CoreFoundation -o bin/apfsvol src/apfsvol.c
 [ -f $AMBROSIA ] || { echo "put ambrosia.bin (Ambrosia 0.1.4) in share/"; exit 1; }
@@ -134,7 +153,7 @@ out=dist/el1even
 mkdir -p $out/bin $out/dylib
 cp -R bigsur lib guest share licenses README.md LICENSE $out/
 find $out -name __pycache__ -prune -exec rm -rf {} +
-cp bin/apfsvol bin/qemu-system-aarch64 bin/bigsur-vz bin/bigsur-vz-image $out/bin/
+cp bin/apfsvol bin/qemu-system-aarch64 bin/bigsur-share bin/bigsur-vz bin/bigsur-vz-image $out/bin/
 
 # Take the Homebrew libraries along and point everything at the copies.
 bundle() {   # file, path to the library folder as seen from it
