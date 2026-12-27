@@ -1,5 +1,7 @@
 # EL1EVEN
 
+English | [简体中文](README.zh-CN.md)
+
 Run macOS 11 Big Sur in a virtual machine on an Apple silicon Mac. Apple's own virtualization goes
 back to macOS 12. This one goes to eleven.
 
@@ -19,27 +21,39 @@ There are two virtual Macs in here:
 
 ![Big Sur 11.7.11 in EL1EVEN, with the About This Mac window open](docs/big-sur.jpg)
 
+**Go to:** [Install](#install) | [Use](#use) | [Share files](#share-files-and-the-clipboard) |
+[Developer Transition Kit](#the-developer-transition-kit) | [Port an app](#bring-your-software-to-the-kit) |
+[Limits](#what-does-not-work) | [Find a fault](#if-something-goes-wrong) | [How it works](#how-it-works)
+
 Say "eleven". EL1 is the level of an ARM processor at which the kernel of a guest runs. We were
 very pleased with ourselves when we noticed.
 
-## Big Sur had a light switch
+## Big Sur had light switches
 
-Before Big Sur was public, its new design hung on one switch inside Apple. The switch was called Glade.
-We started two of Apple's internal versions in EL1EVEN and tried it.
+Before Big Sur was public, its new design hung on a few switches inside Apple. The windows and icons had one called Glade.
+Control Center and Notification Center had two, both called Vapor. We started two of Apple's internal versions in EL1EVEN
+and tried them.
 
 ![The same internal build twice. On the left, with Glade off, Finder looks like Catalina. On the right, with Glade on, it looks like Big Sur](docs/glade.jpg)
 
 Both halves of this picture are build 20A2314a, from June 2020. With Glade off, you get Catalina, with its grey title bars and old
 icons. Turn it on and restart, and Big Sur is there. The Dock did not wait. It has the new shape in both.
 
-- The file on the disk says that Glade is on. It also says that Glade is hidden, and the system does not turn on what is
-  hidden. So the new design was in there, marked "on", and nobody saw it.
-- An earlier build, 20A2261g from April 2020, calls the same switch `NSApplicationGatherMetrics`. That sounds like the
-  most boring thing in macOS, which may have been the idea. It needs a second setting before it does anything.
+![Three menu bars. On the left, new design and old Notification Center. In the middle, Control Center of June. On the right, Control Center of April under the grey menu bar of Catalina](docs/vapor.jpg)
+
+Vapor works without Glade, so you can mix old and new. On the right is build 20A2261g, from April 2020: a grey Catalina menu bar with
+a working Control Center under it, two months before anybody outside saw one.
+
+- The files on the disk of the June build say that Glade and Vapor are on. They also say that both are hidden, and the system
+  does not turn on what is hidden. So the new design was in there, marked "on", and nobody saw it.
+- The April build calls Glade `NSApplicationGatherMetrics`. That sounds like the most boring thing in macOS, which may have
+  been the idea. It needs a second setting before it does anything. Vapor already had its name.
 - That April build still calls itself "Mac OS X". Its version is 10.16. By June it was "macOS", and still 10.16.
-- The switch is still in the public beta 1, so you can turn the new design off there. [TheBobPony](https://x.com/TheBobPony/status/1972605516795818072)
-  found out how, and it works on the virtual kit. They also [report](https://x.com/TheBobPony/status/2086975850411397458)
-  that by beta 5 the switch did nothing.
+- The switches are still in the public beta 1, so you can turn the new parts off there. By beta 5, Glade did nothing,
+  [reports](https://x.com/TheBobPony/status/2086975850411397458) TheBobPony.
+
+[mojave](https://forum.370.network/viewtopic.php?t=57) described Glade and Vapor in the June build in January 2025, and
+[TheBobPony](https://x.com/TheBobPony/status/1972605516795818072) found the way to turn Glade off in beta 1.
 
 <details>
 <summary>Try it yourself</summary>
@@ -51,10 +65,18 @@ sudo mkdir -p /Library/Preferences/FeatureFlags
 sudo /usr/libexec/PlistBuddy -c "Add :AppKit:Glade:Enabled bool false" /Library/Preferences/FeatureFlags/Global.plist
 ```
 
-Then restart. To get Big Sur back, delete that file and restart again.
+To lose Control Center and get the old Notification Center back, use these:
 
-On 20A2314a, use the same commands with `true` to turn the new design on. On 20A2261g, the name is different, and there is a
-second setting:
+```bash
+sudo mkdir -p /Library/Preferences/FeatureFlags
+sudo /usr/libexec/PlistBuddy -c "Add :ControlCenter:Vapor:Enabled bool false" /Library/Preferences/FeatureFlags/Global.plist
+sudo /usr/libexec/PlistBuddy -c "Add :NotificationCenter:Vapor:Enabled bool false" /Library/Preferences/FeatureFlags/Global.plist
+```
+
+Then restart. To get Big Sur back, delete `Global.plist` and restart again.
+
+On 20A2314a, use the same commands with `true` to turn the new parts on. On 20A2261g, Vapor works the same way. Glade has the other name
+there, and a second setting:
 
 ```bash
 sudo mkdir -p /Library/Preferences/FeatureFlags
@@ -66,7 +88,7 @@ The apps of 20A2261g keep their old icons.
 
 </details>
 
-[More about Glade](docs/glade.md), with a picture of the April build.
+[More about Glade and Vapor](docs/glade.md), with a picture of the new windows in the April build.
 
 ## Bring your software to the kit
 
@@ -335,7 +357,7 @@ Not like the real one:
 
 - Atomic operations on data that is not aligned work here, and fail on an A12Z.
 - Filtering of 32-bit floating-point textures works, although Metal says that it does not.
-- A page of memory that a program uses as code and as data, and changes thousands of times a second, can
+- A program can use the same page of memory for code and data, and change it thousands of times a second. Such a page can
   keep newer instructions for a moment.
 - The speed is that of your Mac. There is no Secure Enclave of an A12Z either.
 - `--vz` does not work with it.
@@ -382,7 +404,7 @@ The message names a log file.
 **The window stays black for more than a minute.** That is not dark mode. Close it. Run `bigsur start --verbose`,
 wait a minute, and then run `bigsur report`.
 
-**Something else, or you want to know why.** `bigsur report` writes one file with the settings, the logs and the latest
+**Something else, or you want to know why.** `bigsur report` writes one file. It has the settings, the logs and the latest
 crash reports from inside the virtual Mac. Add `--dtk` for the kit. The [troubleshooting page](docs/troubleshooting.md)
 says how to read it. If you use a coding agent, give it that page. It also says what the agent must leave alone.
 
@@ -459,7 +481,8 @@ We stand on the shoulders of people who did the hard parts:
 - [unfs3](https://github.com/unfs3/unfs3) serves the shared folder, with [changes](patches/unfs3.patch).
 - Apple publishes [XNU](https://github.com/apple-oss-distributions/xnu). What the kernel does for Rosetta follows
   the later version 8792.
-- [TheBobPony](https://x.com/TheBobPony) found the way to turn Glade off in beta 1.
+- [mojave](https://forum.370.network/viewtopic.php?t=57) described Glade and Vapor in an internal build, and
+  [TheBobPony](https://x.com/TheBobPony) found the way to turn Glade off in beta 1.
 - [blacktop](https://github.com/blacktop) makes `ipsw`, and [AppleDB](https://appledb.dev) remembers what Apple forgot.
 
 ## License

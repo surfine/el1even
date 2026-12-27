@@ -151,7 +151,7 @@ echo "==> Package"
 rm -rf dist
 out=dist/el1even
 mkdir -p $out/bin $out/dylib
-cp -R bigsur lib guest share licenses README.md LICENSE $out/
+cp -R bigsur lib guest share licenses README.md README.zh-CN.md LICENSE $out/
 find $out -name __pycache__ -prune -exec rm -rf {} +
 cp bin/apfsvol bin/qemu-system-aarch64 bin/bigsur-share bin/bigsur-vz bin/bigsur-vz-image $out/bin/
 
