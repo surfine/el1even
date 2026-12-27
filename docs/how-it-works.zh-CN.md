@@ -17,21 +17,15 @@
 
 - 内核来自 Apple 为 Big Sur 公开的源代码。我们为后来才有的虚拟硬件做了[改动](../patches/xnu.patch)，又为 Rosetta
   做了[一些改动](../patches/xnu-dtk.patch)，因为 Apple 公开源代码时去掉了那一部分。
-- [`lib/gpupatch.py`](../lib/gpupatch.py) 修正 Big Sur 虚拟图形芯片驱动里的错误。不修的话，画面过一阵会冻住，或者显示旧的画面。
-  每一处错误在文件里都有说明。
-- [`lib/gpudriver.py`](../lib/gpudriver.py) 在程序会加载的那部分驱动里加了一个[小程序库](../src/readback.m)。没有它，程序从图形芯片
-  读回图像时，可能拿到旧的或全黑的。
+- [`lib/gpupatch.py`](../lib/gpupatch.py) 修正 Big Sur 虚拟图形芯片驱动里的错误。不修的话，画面过一阵会冻住，或者显示旧的画面。每一处错误在文件里都有说明。
+- [`lib/gpudriver.py`](../lib/gpudriver.py) 在程序会加载的那部分驱动里加了一个[小程序库](../src/readback.m)。没有它，程序从图形芯片读回图像时，可能拿到旧的或全黑的。
 - 虚拟 Mac 由 QEMU 运行，我们为速度、Retina 和声音做了[改动](../patches/qemu.patch)。
 
-DTK 要做的更多，因为它的系统比 Apple 的虚拟 Mac 驱动还早。[`lib/dtk.py`](../lib/dtk.py) 给它装上 11.7.11 的驱动和 DTK 的硬件描述。
-内核也有[更多改动](../patches/xnu-dtk.patch)，好运行较旧的系统。QEMU 会在虚拟 Mac 运行每一页代码之前先检查一遍，把 A12Z
+DTK 要做的更多，因为它的系统比 Apple 的虚拟 Mac 驱动还早。[`lib/dtk.py`](../lib/dtk.py) 给它装上 11.7.11 的驱动和 DTK 的硬件描述。内核也有[更多改动](../patches/xnu-dtk.patch)，好运行较旧的系统。QEMU 会在虚拟 Mac 运行每一页代码之前先检查一遍，把 A12Z
 之后才有的指令藏起来。[另一个程序库](../src/dtk)对 Metal 做同样的事。如果用的是内部版本的副本，[`lib/dump.py`](../lib/dump.py)
 会补回文件的所有者和保护标记，大多数副本都丢了这些。
 
-用 `--vz` 时，[一个小程序](../src/vz/main.m)代替 QEMU。Virtualization.framework 只能启动 macOS 12 及以后的客户机，所以这个程序用的是它
-启动 Linux 的那一部分。[另一个程序](../src/vz/image/src/main.rs)事先做完固件的工作，交给框架一份看起来像 Linux 内核的内存映像。
-简单说，Big Sur 穿着企鹅装走了进去，门口没人问。框架的这一部分没有给 Mac 用的图形芯片，所以改过的内核把图形驱动的请求转给
-第一个程序，再由它交给 Apple 的 ParavirtualizedGraphics。细节和限制见[这一页](virtualization-framework.zh-CN.md)。
+用 `--vz` 时，[一个小程序](../src/vz/main.m)代替 QEMU。Virtualization.framework 只能启动 macOS 12 及以后的客户机，所以这个程序用的是它启动 Linux 的那一部分。[另一个程序](../src/vz/image/src/main.rs)事先做完固件的工作，交给框架一份看起来像 Linux 内核的内存映像。简单说，Big Sur 穿着企鹅装走了进去，门口没人问。框架的这一部分没有给 Mac 用的图形芯片，所以改过的内核把图形驱动的请求转给第一个程序，再由它交给 Apple 的 ParavirtualizedGraphics。细节和限制见[这一页](virtualization-framework.zh-CN.md)。
 
 ## 成功之前是什么样子
 

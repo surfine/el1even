@@ -1,6 +1,6 @@
 <h1 align="center">EL1EVEN</h1>
 
-<p align="center"><b>在搭载 Apple 芯片的 Mac 上，用虚拟机运行 macOS 11 Big Sur</b></p>
+<p align="center"><b>在搭载 Apple 芯片的 Mac 上，运行虚拟的 Developer Transition Kit 和 macOS 11 Big Sur</b></p>
 
 <p align="center">
   <a href="https://github.com/surfine/el1even/releases/latest"><img alt="最新版本" src="https://img.shields.io/github/v/release/surfine/el1even?label=release&color=0a84ff"></a>
@@ -13,31 +13,51 @@
 <p align="center">
   <a href="https://www.bilibili.com/video/BV1T1SLzaELX/"><img src="docs/penguins.webp" width="820" alt="一个金色机器人打开一张 Big Sur 海岸的巨幅企鹅照片，觉得有点挤，然后又加了一只企鹅"></a>
   <br>
-  <sub>我们在虚拟机里重拍了 WWDC20 的 Mac 演示。<a href="https://www.bilibili.com/video/BV1T1SLzaELX/">在 B 站看完整短片</a>（4 分半）。</sub>
+  <sub>我们重拍了 WWDC20 的 Mac 演示，画面就录自虚拟 DTK。<a href="https://www.bilibili.com/video/BV1T1SLzaELX/">在 B 站看完整短片</a>（4 分半）。</sub>
 </p>
 
-Apple 自家的虚拟化最早只支持到 macOS 12，这个项目支持到 11。一行命令就能装好一台虚拟 Mac，有 Metal 图形、网络、声音和
-Retina 屏幕，macOS 的文件直接从 Apple 下载。另一台虚拟 Mac 照着 2020 年的 Developer Transition Kit（DTK）来做，
-你可以用它把今天的软件带回 DTK。
+2020 年 6 月，Apple 借给开发者一台装着 iPad 芯片的 Mac mini，也就是 Developer Transition Kit（DTK），后来又收了回去。EL1EVEN
+可以做一台虚拟的，连 A12Z 的限制也一起带上。今天的程序放到第一台 Apple 芯片的 Mac 上会怎样，你可以自己看。它还能做一台装着最后一版
+Big Sur 的虚拟 Mac，留给日常使用。Apple 自家的虚拟化最早只支持到 macOS 12，这个项目支持到 11。
 
-[安装](#安装) | [使用](#使用) | [Developer Transition Kit](#developer-transition-kit) | [移植软件](#把你的软件带到-dtk-上) |
-[做不到的事](#做不到的事) | [文档](#文档) | [下载](https://github.com/surfine/el1even/releases)
+[DTK](#developer-transition-kit) | [Virtualization.framework](#用-virtualizationframework-运行-big-sur) | [安装](#安装) |
+[移植软件](#把你的软件带到-dtk-上) | [使用](#使用) | [做不到的事](#做不到的事) | [文档](#文档) |
+[下载](https://github.com/surfine/el1even/releases)
+
+## Developer Transition Kit
+
+![虚拟 DTK 的“关于本机”：版本 10.16 Beta，Apple Development Platform，Apple A12Z Bionic](docs/kit.jpg)
+
+改掉“关于本机”里的名字很容易，难的是让新芯片守旧芯片的规矩。你的 Mac 认识 A12Z 之后才有的指令，遇到了会直接执行。所以我们改了这些：
+
+- 虚拟 Mac 运行每一页代码之前，EL1EVEN 先检查一遍，把较新的指令藏起来。程序在 A12Z 上因为这些指令停下，在这里也会停下。其余的代码直接在你 Mac 的处理器上运行。
+- Metal 报告的是 A12Z 的 GPU 家族和各项上限。Tile shader 和 ASTC 纹理都能用。
+- 给 Intel Mac 写的程序能运行。Apple 公开 Big Sur 内核源码时，去掉了 Rosetta 需要的部分。我们参照 Apple 后来的内核补了回来，用的是 DTK 的 16 KB 内存页。AVX 不能用，跟 2020 年一样。
+
+它怎样介绍自己，我们拿真机对照过。目前我们没有找到第二个能做虚拟 DTK 的项目。它能运行 macOS 11.0 beta 1 和 11.2.3，也能启动两个内部版本的副本，分别来自 2020 年 4 月和 6 月。系统要你自己准备，因为这个项目不转发 macOS 的文件。11.2.3 只要有 Apple 服务器上的地址就够了。
+
+[DTK 那一页](docs/developer-transition-kit.zh-CN.md)写了系统从哪里来，以及虚拟 DTK 跟真机哪里不同。不要在 DTK 里运行你信不过的程序。这些旧系统的沙盒跟较新的内核配合不了。
+
+## 用 Virtualization.framework 运行 Big Sur
 
 ![EL1EVEN 里的 Big Sur 11.7.11，开着“关于本机”窗口](docs/big-sur.jpg)
 
+Apple 的这个框架不肯启动 macOS 12 之前的版本，却肯启动 Linux。EL1EVEN 就给它一份看起来像 Linux 内核的内存映像，Big Sur 穿着企鹅装走了进去。Metal 能用，系统完整性保护也开着。我们没有找到另一个这样启动 macOS 11 的项目。[这一页](docs/virtualization-framework.zh-CN.md)讲了具体做法。
+
+运行 Big Sur 有两种方式。默认是 QEMU 加 Hypervisor.framework，因为我们对它测试得更多。加上 `--vz` 就改用 Virtualization.framework。在我们的处理器测试里，两种方式的用时跟 Mac 本身相差都不到 2%。
+
 ## 两台虚拟 Mac
 
-| | Big Sur | Developer Transition Kit |
+| | Developer Transition Kit | Big Sur |
 | --- | --- | --- |
-| 用途 | 日常使用 | 把软件带到 A12Z 的 Mac 上 |
-| macOS | 11.7.11，最后一版 | 11.0 beta 1 或 11.2.3 |
-| macOS 的文件 | 自动从 Apple 下载 | 恢复文件由你自己准备 |
-| 图形 | Metal | Metal，带着 A12Z 的限制 |
+| 用途 | 把软件带到 A12Z 的 Mac 上 | 日常使用 |
+| macOS | 11.0 beta 1 或 11.2.3 | 11.7.11，最后一版 |
+| macOS 的文件 | 恢复文件或它的地址，由你自己准备 | 自动从 Apple 下载 |
+| 图形 | Metal，带着 A12Z 的限制 | Metal |
 | 给 Intel Mac 写的程序 | 能运行，靠 Rosetta 2 | 能运行，靠 Rosetta 2 |
-| 运行在 | QEMU，或 Apple 的 Virtualization.framework | QEMU |
+| 运行在 | QEMU 加 Hypervisor.framework | 同左，或 Virtualization.framework |
 
-名字念 “eleven”。EL1 是 ARM 处理器上虚拟机内核运行的级别，正好能拼进 eleven。
-发现这一点的时候，我们得意了好一阵。
+名字念 “eleven”。EL1 是 ARM 处理器上虚拟机内核运行的级别，正好能拼进 eleven。发现这一点的时候，我们得意了好一阵。
 
 ## Big Sur 有几个电灯开关
 
@@ -54,11 +74,9 @@ Vapor。我们在 EL1EVEN 里启动了两个 Apple 内部版本，挨个试了�
 
 ![三个菜单栏。左边是新设计配旧通知中心；中间是 6 月的控制中心；右边是 4 月的控制中心，上面还是 Catalina 的灰色菜单栏](docs/vapor.jpg)
 
-Vapor 不依赖 Glade，所以新旧可以混搭。右边是 2020 年 4 月的 20A2261g：菜单栏还是 Catalina 那条灰的，下面却弹出了
-能用的控制中心，比外界第一次见到它早了两个月。
+Vapor 不依赖 Glade，所以新旧可以混搭。右边是 2020 年 4 月的 20A2261g：菜单栏还是 Catalina 那条灰的，下面却弹出了能用的控制中心，比外界第一次见到它早了两个月。
 
-- 4 月版管 Glade 叫 `NSApplicationGatherMetrics`，听起来是 macOS 里最无聊的东西，也许这正是目的。它还要配合另一个设置才有反应。
-  Vapor 那时已经叫 Vapor 了。
+- 4 月版管 Glade 叫 `NSApplicationGatherMetrics`，听起来是 macOS 里最无聊的东西，也许这正是目的。它还要配合另一个设置才有反应。Vapor 那时已经叫 Vapor 了。
 - 在“终端”里，4 月版还自称“Mac OS X”，版本号是 10.16。到 6 月改叫“macOS”，版本号仍是 10.16。
 - “应用程序”里全是 Apple 的内部工具，有 Bloodhound、Cauldron，还有 Crash Test Dummy。“关于本机”里的处理器是 0 MHz，相当谦虚。
 
@@ -66,42 +84,74 @@ Vapor 不依赖 Glade，所以新旧可以混搭。右边是 2020 年 4 月的 2
 
 </details>
 
-公开的 beta 1 里还留着这些开关，所以你可以在那里关掉新设计，做法见 [Glade 和 Vapor](docs/glade.zh-CN.md)。
-[mojave](https://forum.370.network/viewtopic.php?t=57) 在 2025 年 1 月写过 6 月版里的这两个开关。在 beta 1 里关掉 Glade 的办法来自
+公开的 beta 1 里还留着这些开关，所以你可以在那里关掉新设计，做法见 [Glade 和 Vapor](docs/glade.zh-CN.md)。[mojave](https://forum.370.network/viewtopic.php?t=57) 在 2025 年 1 月写过 6 月版里的这两个开关。在 beta 1 里关掉 Glade 的办法来自
 [TheBobPony](https://x.com/TheBobPony/status/1972605516795818072)。
 
 ## 安装
 
 你需要：
 
-- 一台搭载 Apple 芯片的 Mac，系统是 macOS 27 或更新版本。我们的测试实验室目前是一台 M5 MacBook Air，macOS 27.2。
-  它没有风扇，但它有我们
-- 50 GB 可用空间。情怀是很重的
+- 一台搭载 Apple 芯片的 Mac，系统是 macOS 27 或更新版本。我们的测试实验室目前是一台 M5 MacBook Air，macOS 27.2。它没有风扇，但它有我们
+- 每台虚拟 Mac 50 GB 可用空间。情怀是很重的
 - Apple 的命令行工具（没装的话，安装程序会提示你装）
 
-打开“终端”，粘贴这一行：
+想要装着 macOS 11.2.3 的 DTK，打开“终端”，粘贴下面几行。它们需要 [Homebrew](https://brew.sh)：
+
+```bash
+brew install blacktop/tap/ipsw
+curl -fsSL https://github.com/surfine/el1even/releases/latest/download/install.sh | \
+  bash -s -- --dtk "$(ipsw download ipsw --macos --build 20D91 --urls)"
+```
+
+想要 Big Sur，一行就够：
 
 ```bash
 curl -fsSL https://github.com/surfine/el1even/releases/latest/download/install.sh | bash
 ```
 
-安装程序会问你虚拟 Mac 的账户名和密码，然后从 Apple 下载 macOS（9.3 GB），做好磁盘，启动 Big Sur。整个过程不需要管理员密码。
-下载中断了，就把同一行再运行一次。它会接着下载，并且绝口不提这件事。
+两台可以都装。安装程序会问你虚拟 Mac 的账户名和密码，然后从 Apple 下载 macOS，做好磁盘，启动虚拟 Mac。DTK 要下载 12.2 GB，外加
+1.7 GB 驱动；Big Sur 是 9.3 GB。整个过程不需要管理员密码。下载中断了，就把同一条命令再运行一次。它会接着下载，并且绝口不提这件事。
+
+## 把你的软件带到 DTK 上
+
+真的 DTK 还能用，只是很多新软件在上面跑不起来。现在的编译器默认面向 M1，A12Z 遇到不认识的指令，程序当场就停。系统也停在
+macOS 11.2.3。有源代码的话，这两个问题都能解决。
+
+[**移植指南**](skills/port-to-dtk/SKILL.zh-CN.md)讲了 C、C++、Swift、Rust、Go 和网页 App 的做法。内容来自我们搬上真机的两个 App，以及虚拟 DTK 上的测试。附带的检查工具能找出 A12Z 没有的指令，用它不需要 DTK：
+
+```bash
+git clone https://github.com/surfine/el1even
+python3 el1even/skills/port-to-dtk/scripts/check.py /Applications/Some.app
+```
+
+没有源代码，也可以用[一个脚本](skills/port-to-dtk/references/closed-source.zh-CN.md)修改 App 的副本。小 App 常常能这样启动，新的大型 App 往往不行。支持 iOS 14 的 iPhone 和 iPad App 也有机会启动，前提是没有被 App Store 加密。
+
+这份指南也是给编程助手用的 skill。用 Claude Code 的话，复制过去就行：
+
+```bash
+mkdir -p ~/.claude/skills && cp -R el1even/skills/port-to-dtk ~/.claude/skills/
+```
+
+然后说：“把这个 App 移植到 DTK。”
+
+如果你有真的 DTK，**千万不要抹掉它**。有机主反映，从 2024 年 12 月起，抹掉的 DTK 无法再次激活。[dtk-guard.sh](docs/developer-transition-kit.zh-CN.md#让真的-dtk-联网) 可以不让它联系 Apple，[几个监控工具的补丁](monitors/README.zh-CN.md)能显示
+A12Z 的频率和功耗。
 
 ## 使用
 
-在你个人文件夹的“应用程序”里打开 **Big Sur**。要关机，就在窗口里的苹果菜单选“关机”。在“终端”里也能操作：
+在你个人文件夹的“应用程序”里打开 **Developer Transition Kit** 或 **Big Sur**。要关机，就在窗口里的苹果菜单选“关机”。在“终端”里也能操作：
 
 ```bash
-bigsur start          # start the virtual Mac
-bigsur start --vz     # start it on Virtualization.framework
+bigsur start --dtk    # start the virtual kit
+bigsur start          # start Big Sur
+bigsur start --vz     # start Big Sur on Virtualization.framework
 bigsur clone vm test  # make a copy with the name "test"
 bigsur report         # write a file that helps to find a fault
 ```
 
-这四条依次是：启动，用 Virtualization.framework 启动，做一个叫 `test` 的副本，写一份方便查问题的报告。
+这五条依次是：启动虚拟 DTK，启动 Big Sur，用 Virtualization.framework 启动 Big Sur，做一个叫 `test` 的副本，写一份方便查问题的报告。
 
-要共享文件夹和剪贴板，先把虚拟 Mac 关机，然后：
+要跟 Big Sur 共享文件夹和剪贴板，先把它关机，然后：
 
 ```bash
 mkdir -p ~/Shared
@@ -117,51 +167,6 @@ bigsur start vm
 
 [全部命令和选项](docs/usage.zh-CN.md)另有一页，那里还有远程登录、脚本和共享的更多细节。
 
-## Developer Transition Kit
-
-2020 年 6 月，Apple 借给开发者一台装着 iPad 芯片的 Mac mini，后来又收了回去。`bigsur` 可以做一台虚拟的。它自称 `ADP3,2`，芯片是 A12Z。
-A12Z 会报非法指令的地方，它也会报。
-
-![虚拟 DTK 的“关于本机”：版本 10.16 Beta，Apple Development Platform，Apple A12Z Bionic](docs/kit.jpg)
-
-系统要你自己准备。这个项目不带 macOS 的文件，也不转发。macOS 11.2.3 的文件还在 Apple 的服务器上，`bigsur` 有地址就够了：
-
-```bash
-brew install blacktop/tap/ipsw
-bigsur create --dtk "$(ipsw download ipsw --macos --build 20D91 --urls)"
-```
-
-[DTK 那一页](docs/developer-transition-kit.zh-CN.md)写了大家从哪里找到 beta 1、怎样启动内部版本的副本，以及虚拟 DTK 跟真机哪里不同。
-不要在 DTK 里运行你信不过的程序。这些旧系统的沙盒跟较新的内核配合不了。
-
-## 把你的软件带到 DTK 上
-
-真的 DTK 还能用，只是很多新软件在上面跑不起来。现在的编译器默认面向 M1，A12Z 遇到不认识的指令，程序当场就停。系统也停在
-macOS 11.2.3。有源代码的话，这两个问题都能解决。
-
-[**移植指南**](skills/port-to-dtk/SKILL.zh-CN.md)讲了 C、C++、Swift、Rust、Go 和网页 App 的做法。内容来自我们搬上真机的两个 App，
-以及虚拟 DTK 上的测试。附带的检查工具能找出 A12Z 没有的指令，用它不需要 DTK：
-
-```bash
-git clone https://github.com/surfine/el1even
-python3 el1even/skills/port-to-dtk/scripts/check.py /Applications/Some.app
-```
-
-没有源代码，也可以用[一个脚本](skills/port-to-dtk/references/closed-source.zh-CN.md)修改 App 的副本。小 App 常常能这样启动，
-新的大型 App 往往不行。支持 iOS 14 的 iPhone 和 iPad App 也有机会启动，前提是没有被 App Store 加密。
-
-这份指南也是给编程助手用的 skill。用 Claude Code 的话，复制过去就行：
-
-```bash
-mkdir -p ~/.claude/skills && cp -R el1even/skills/port-to-dtk ~/.claude/skills/
-```
-
-然后说：“把这个 App 移植到 DTK。”
-
-如果你有真的 DTK，**千万不要抹掉它**。有机主反映，从 2024 年 12 月起，抹掉的 DTK 无法再次激活。
-[dtk-guard.sh](docs/developer-transition-kit.zh-CN.md#让真的-dtk-联网) 可以不让它联系 Apple，[几个监控工具的补丁](monitors/README.zh-CN.md)能显示
-A12Z 的频率和功耗。
-
 ## 做不到的事
 
 我们宁愿你在这里读到，也不想你半夜才发现。
@@ -176,12 +181,12 @@ A12Z 的频率和功耗。
 
 | 页面 | 内容 |
 | --- | --- |
-| [使用 EL1EVEN](docs/usage.zh-CN.md) | 全部命令、选项、共享、副本、远程登录、Rosetta |
 | [Developer Transition Kit](docs/developer-transition-kit.zh-CN.md) | 系统从哪里来、哪些跟真机一样、内部版本、`dtk-guard.sh` |
 | [移植指南](skills/port-to-dtk/SKILL.zh-CN.md) | 怎样为 A12Z 和 macOS 11 编译或改造程序 |
+| [在 Virtualization.framework 上运行 Big Sur](docs/virtualization-framework.zh-CN.md) | 一个从 macOS 12 起步的框架，怎样启动 macOS 11 |
+| [使用 EL1EVEN](docs/usage.zh-CN.md) | 全部命令、选项、共享、副本、远程登录、Rosetta |
 | [排错说明](docs/troubleshooting.zh-CN.md) | 各种提示是什么意思，以及编程助手帮你时要守的规矩 |
 | [EL1EVEN 的工作原理](docs/how-it-works.zh-CN.md) | 磁盘、内核、图形驱动和固件 |
-| [在 Virtualization.framework 上运行 Big Sur](docs/virtualization-framework.zh-CN.md) | 一个从 macOS 12 起步的框架，怎样启动 macOS 11 |
 | [Glade 和 Vapor](docs/glade.zh-CN.md) | Big Sur 新设计的开关，在三个版本里的样子 |
 | [制作过程中的图片](docs/making-of.zh-CN.md) | 白屏、黑屏和企鹅 |
 | [短片是怎样做的](film/README.zh-CN.md) | 画企鹅和机器人、写配乐的程序 |
@@ -192,8 +197,7 @@ A12Z 的频率和功耗。
 如果安装没有完成，把同一条命令再运行一次，不会重新下载 macOS。如果窗口黑了一分钟以上，那不是深色模式。关掉它，运行
 `bigsur start --verbose`，等一分钟，再运行 `bigsur report`。[排错说明](docs/troubleshooting.zh-CN.md)教你怎么读这份报告。
 
-要反馈问题，请开一个 [issue](https://github.com/surfine/el1even/issues)，附上报告，中文也可以。`bigsur` 会去掉你的名字和序列号，
-但日志里可能还有别的私人内容。请先自己看一遍。
+要反馈问题，请开一个 [issue](https://github.com/surfine/el1even/issues)，附上报告，中文也可以。`bigsur` 会去掉你的名字和序列号，但日志里可能还有别的私人内容。请先自己看一遍。
 
 ## 自己编译
 

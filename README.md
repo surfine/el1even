@@ -1,6 +1,6 @@
 <h1 align="center">EL1EVEN</h1>
 
-<p align="center"><b>macOS 11 Big Sur in a virtual machine, on a Mac with Apple silicon</b></p>
+<p align="center"><b>A virtual Developer Transition Kit, and macOS 11 Big Sur, on a Mac with Apple silicon</b></p>
 
 <p align="center">
   <a href="https://github.com/surfine/el1even/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/surfine/el1even?label=release&color=0a84ff"></a>
@@ -13,28 +13,58 @@
 <p align="center">
   <a href="https://www.bilibili.com/video/BV1T1SLzaELX/"><img src="docs/penguins.webp" width="820" alt="A golden robot opens a very large picture of penguins on Big Sur, decides that it is a little crowded, and adds one more penguin"></a>
   <br>
-  <sub>We remade the Mac demo of WWDC20 inside a virtual machine. <a href="https://www.bilibili.com/video/BV1T1SLzaELX/">Watch the full film on Bilibili</a> (4.5 minutes).</sub>
+  <sub>We remade the Mac demo of WWDC20, and recorded it on the virtual kit. <a href="https://www.bilibili.com/video/BV1T1SLzaELX/">Watch the full film on Bilibili</a> (4.5 minutes).</sub>
 </p>
 
-Apple's own virtualization goes back to macOS 12. This one goes to eleven. One command sets up a virtual Mac with Metal graphics,
-network, sound and a Retina display, and the files of macOS come straight from Apple. A second virtual Mac behaves like the
-Developer Transition Kit of 2020, so you can bring today's software back to it.
+In June 2020 Apple lent developers a Mac mini with the chip of an iPad. Then it asked for them back. EL1EVEN makes a virtual one,
+with the limits of its A12Z, so you can see today what a program does on the first Mac of its kind. It also makes a virtual Mac with the
+last version of Big Sur, for every day. Apple's own virtualization goes back to macOS 12. This one goes to eleven.
 
-[Install](#install) | [Use](#use) | [Developer Transition Kit](#the-developer-transition-kit) | [Port an app](#bring-your-software-to-the-kit) |
-[Limits](#what-does-not-work) | [Documentation](#documentation) | [Releases](https://github.com/surfine/el1even/releases)
+[The kit](#the-developer-transition-kit) | [Virtualization.framework](#big-sur-on-virtualizationframework) | [Install](#install) |
+[Port an app](#bring-your-software-to-the-kit) | [Use](#use) | [Limits](#what-does-not-work) | [Documentation](#documentation) |
+[Releases](https://github.com/surfine/el1even/releases)
+
+## The Developer Transition Kit
+
+![About This Mac in the virtual kit: version 10.16 Beta, Apple Development Platform, Apple A12Z Bionic](docs/kit.jpg)
+
+A name in About This Mac is easy to change. The hard part is a new chip that has to act like an old one. Your Mac knows instructions that
+came after the A12Z, and would simply run them. So this is what we changed:
+
+- EL1EVEN looks through every page of code before the virtual Mac runs it, and hides the newer
+  instructions. A program that stops on an A12Z because of one of them stops here too. The rest runs directly on your Mac's processor.
+- Metal reports the GPU family and the limits of the A12Z. Tile shaders and ASTC textures work.
+- Programs for Intel Macs run. Apple left the part for Rosetta out of the open source kernel of Big Sur. We put it back, with a later kernel of Apple
+  as the model and the 16 KB pages of the kit. AVX does not work, as in 2020.
+
+We compared the way it describes itself with a real kit. We have not found another project that makes a virtual one. It runs macOS 11.0 beta 1
+and 11.2.3, and it can start a copy of two internal builds, from April and June 2020. You bring the system, because this project does not pass on
+files of macOS. For 11.2.3, the address on Apple's server is enough.
+
+[The page about the kit](docs/developer-transition-kit.md) says where the systems come from and where the virtual kit differs from a real one.
+Do not run programs there that you do not trust. The sandbox of these old systems does not work with the newer kernel.
+
+## Big Sur on Virtualization.framework
 
 ![Big Sur 11.7.11 in EL1EVEN, with the About This Mac window open](docs/big-sur.jpg)
 
+Apple's framework refuses to start a version of macOS before 12. It does start Linux. So EL1EVEN gives it a memory image that looks like
+a Linux kernel, and Big Sur walks in with a penguin costume on. Metal works, and System Integrity Protection stays on. We have not found another project that
+starts macOS 11 this way. [This page](docs/virtualization-framework.md) shows how it works.
+
+You can choose between two ways to run Big Sur. QEMU with Hypervisor.framework is the default, because we tested it more. `--vz` uses
+Virtualization.framework. In our processor test, both took within 2% of the time that the Mac itself needs.
+
 ## Two virtual Macs
 
-| | Big Sur | Developer Transition Kit |
+| | Developer Transition Kit | Big Sur |
 | --- | --- | --- |
-| For | Daily use | Bringing software to a Mac with an A12Z |
-| macOS | 11.7.11, the last one | 11.0 beta 1 or 11.2.3 |
-| Files of macOS | Downloaded from Apple for you | You bring the restore file |
-| Graphics | Metal | Metal, with the limits of the A12Z |
+| For | Bringing software to a Mac with an A12Z | Daily use |
+| macOS | 11.0 beta 1 or 11.2.3 | 11.7.11, the last one |
+| Files of macOS | You bring the restore file, or its address | Downloaded from Apple for you |
+| Graphics | Metal, with the limits of the A12Z | Metal |
 | Programs for Intel Macs | Yes, with Rosetta 2 | Yes, with Rosetta 2 |
-| Runs on | QEMU, or Apple's Virtualization.framework | QEMU |
+| Runs on | QEMU with Hypervisor.framework | The same, or Virtualization.framework |
 
 Say "eleven". EL1 is the level of an ARM processor at which the kernel of
 a guest runs. We were very pleased with ourselves when we noticed.
@@ -79,67 +109,26 @@ You need:
 
 - a Mac with Apple silicon and macOS 27 or later. So far our test lab is one M5 MacBook Air with
   macOS 27.2. It has no fan, but it has us
-- 50 GB of free space. Nostalgia is heavy
+- 50 GB of free space for each virtual Mac. Nostalgia is heavy
 - Apple's command line tools (the installer offers them if they are missing)
 
-Open Terminal and paste this line:
+For the kit with macOS 11.2.3, open Terminal and paste these lines. They need [Homebrew](https://brew.sh):
+
+```bash
+brew install blacktop/tap/ipsw
+curl -fsSL https://github.com/surfine/el1even/releases/latest/download/install.sh | \
+  bash -s -- --dtk "$(ipsw download ipsw --macos --build 20D91 --urls)"
+```
+
+For Big Sur, one line is enough:
 
 ```bash
 curl -fsSL https://github.com/surfine/el1even/releases/latest/download/install.sh | bash
 ```
 
-The installer asks for an account name and a password for the virtual Mac. Then it downloads
-macOS from Apple (9.3 GB), builds the disk and starts Big Sur. It does not need an administrator
-password. If the download stops, run the same line again. It continues where it stopped, and
-nobody will mention it.
-
-## Use
-
-Open **Big Sur** in the Applications folder of your home folder. To stop it, choose Shut Down
-from the Apple menu inside the window. You can do the same from Terminal:
-
-```bash
-bigsur start          # start the virtual Mac
-bigsur start --vz     # start it on Virtualization.framework
-bigsur clone vm test  # make a copy with the name "test"
-bigsur report         # write a file that helps to find a fault
-```
-
-To share a folder and the clipboard, shut the virtual Mac down, and then:
-
-```bash
-mkdir -p ~/Shared
-bigsur set vm --share ~/Shared --clipboard
-bigsur start vm
-```
-
-![Finder in the virtual Mac shows the folder Shared, with pictures from the other Mac](docs/shared-folder.jpg)
-
-Programs for Intel Macs run through Apple's own Rosetta 2. macOS asks to install it the first time you open one.
-
-![Two programs for Intel Macs on the virtual Mac: Shipyard with the bridge of a ship, and Canyon with a stone gate in a jungle](docs/intel-apps.jpg)
-
-[All commands and options](docs/usage.md) are on their own page, with Remote Login, scripts and more about sharing.
-
-## The Developer Transition Kit
-
-In June 2020 Apple lent developers a Mac mini with the chip of an iPad. Then it asked for them back.
-`bigsur` can make a virtual one. It says that it is an `ADP3,2` with an A12Z, and programs get an illegal
-instruction where the A12Z would give them one.
-
-![About This Mac in the virtual kit: version 10.16 Beta, Apple Development Platform, Apple A12Z Bionic](docs/kit.jpg)
-
-You bring the system. This project does not have the files of macOS, and does not pass them on. For macOS 11.2.3, the file is still on
-Apple's server, and `bigsur` needs only its address:
-
-```bash
-brew install blacktop/tap/ipsw
-bigsur create --dtk "$(ipsw download ipsw --macos --build 20D91 --urls)"
-```
-
-[The page about the kit](docs/developer-transition-kit.md) says where people find beta 1, how to start a copy of an internal build, and where the
-virtual kit differs from a real one. Do not run programs there that you do not trust. The sandbox of these old systems does not
-work with the newer kernel.
+You can have both. The installer asks for an account name and a password for the virtual Mac. Then it downloads macOS from Apple, builds the
+disk and starts the virtual Mac. That is 12.2 GB for the kit, plus 1.7 GB of drivers, and 9.3 GB for Big Sur. It does not need an
+administrator password. If the download stops, run the same line again. It continues where it stopped, and nobody will mention it.
 
 ## Bring your software to the kit
 
@@ -171,6 +160,35 @@ If you own a real kit, **never erase it**. Owners report that since December 202
 [dtk-guard.sh](docs/developer-transition-kit.md#take-a-real-kit-online) can keep yours from talking to Apple, and
 [patched monitors](monitors/README.md) show the clock speed and power of its A12Z.
 
+## Use
+
+Open **Developer Transition Kit** or **Big Sur** in the Applications folder of your home folder. To stop it, choose Shut Down
+from the Apple menu inside the window. You can do the same from Terminal:
+
+```bash
+bigsur start --dtk    # start the virtual kit
+bigsur start          # start Big Sur
+bigsur start --vz     # start Big Sur on Virtualization.framework
+bigsur clone vm test  # make a copy with the name "test"
+bigsur report         # write a file that helps to find a fault
+```
+
+To share a folder and the clipboard with Big Sur, shut it down, and then:
+
+```bash
+mkdir -p ~/Shared
+bigsur set vm --share ~/Shared --clipboard
+bigsur start vm
+```
+
+![Finder in the virtual Mac shows the folder Shared, with pictures from the other Mac](docs/shared-folder.jpg)
+
+Programs for Intel Macs run through Apple's own Rosetta 2. macOS asks to install it the first time you open one.
+
+![Two programs for Intel Macs on the virtual Mac: Shipyard with the bridge of a ship, and Canyon with a stone gate in a jungle](docs/intel-apps.jpg)
+
+[All commands and options](docs/usage.md) are on their own page, with Remote Login, scripts and more about sharing.
+
 ## What does not work
 
 We would rather you read it here than find out at midnight.
@@ -188,12 +206,12 @@ We would rather you read it here than find out at midnight.
 
 | Page | What is in it |
 | --- | --- |
-| [Use EL1EVEN](docs/usage.md) | All commands, options, sharing, copies, Remote Login, Rosetta |
 | [The Developer Transition Kit](docs/developer-transition-kit.md) | Where the system comes from, what is like the real kit, internal builds, `dtk-guard.sh` |
 | [The porting guide](skills/port-to-dtk/SKILL.md) | How to build or adapt a program for the A12Z and macOS 11 |
+| [Big Sur on Virtualization.framework](docs/virtualization-framework.md) | How macOS 11 starts on a framework that begins with 12 |
+| [Use EL1EVEN](docs/usage.md) | All commands, options, sharing, copies, Remote Login, Rosetta |
 | [Find a fault](docs/troubleshooting.md) | What the messages mean, and rules for a coding agent that helps you |
 | [How EL1EVEN works](docs/how-it-works.md) | The disk, the kernel, the graphics driver and the firmware |
-| [Big Sur on Virtualization.framework](docs/virtualization-framework.md) | How macOS 11 starts on a framework that begins with 12 |
 | [Glade and Vapor](docs/glade.md) | The switches for the design of Big Sur, in three builds |
 | [Pictures from the making](docs/making-of.md) | White screens, black screens and penguins |
 | [How the film was made](film/README.md) | The programs behind the penguins, the robots and the music |

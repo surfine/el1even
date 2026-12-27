@@ -4,8 +4,7 @@
 
 # Developer Transition Kit
 
-2020 年 6 月，Apple 借给开发者一台装着 iPad 芯片的 Mac mini，后来又收了回去。`bigsur` 可以做一台虚拟的。它自称 `ADP3,2`，芯片是 A12Z。
-A12Z 会报非法指令的地方，它也会报。
+2020 年 6 月，Apple 借给开发者一台装着 iPad 芯片的 Mac mini，后来又收了回去。`bigsur` 可以做一台虚拟的。它自称 `ADP3,2`，芯片是 A12Z。A12Z 会报非法指令的地方，它也会报。
 
 ![虚拟 DTK 的“关于本机”：版本 10.16 Beta，Apple Development Platform，Apple A12Z Bionic](kit.jpg)
 
@@ -39,7 +38,11 @@ bigsur create --dtk "$(ipsw download ipsw --macos --build 20D91 --urls)"
 每台 DTK 还需要 11.7.11 的驱动，`bigsur` 会从 Apple 下载（1.7 GB）。DTK 跟普通的虚拟 Mac 并存，有自己的 App，叫
 **Developer Transition Kit**。在“终端”里，给 `start`、`update` 和 `delete` 加上 `--dtk`。
 
-如果你还没装 el1even，又只想要 DTK，就在安装命令后面加上 `--dtk` 和路径。
+如果你还没装 el1even，又只想要 DTK，一行就能做完这两件事：
+
+```bash
+curl -fsSL https://github.com/surfine/el1even/releases/latest/download/install.sh | bash -s -- --dtk ~/Downloads/UniversalMac_11.0_20A5299w_Restore.ipsw
+```
 
 不要在 DTK 里运行你信不过的程序。这些旧系统的沙盒跟较新的内核配合不了，App 能碰到的东西比应有的多。
 
@@ -77,18 +80,15 @@ bigsur create --dtk ~/Desktop/kit.dmg
 
 ## 让真的 DTK 联网
 
-有机主反映，从 2024 年 12 月起，抹掉的 DTK 无法再次激活。所以**千万不要抹掉你的 DTK**。据我们所知，还没有哪台 DTK 因为联网而不能用。
-如果你还是不想让它联系 Apple，就把 [dtk-guard.sh](../guest/dtk-guard.sh) 复制到 DTK 上：
+有机主反映，从 2024 年 12 月起，抹掉的 DTK 无法再次激活。所以**千万不要抹掉你的 DTK**。据我们所知，还没有哪台 DTK 因为联网而不能用。如果你还是不想让它联系 Apple，就把 [dtk-guard.sh](../guest/dtk-guard.sh) 复制到 DTK 上：
 
 ```bash
 sudo ./dtk-guard.sh on
 ```
 
-它会屏蔽 Apple 拥有的全部地址，App Store、iCloud、iMessage 和 Apple 的安全更新也会一起停用。`on --names` 只屏蔽激活、软件更新和
-诊断报告。`status` 显示屏蔽了什么，`off` 取消屏蔽。
+它会屏蔽 Apple 拥有的全部地址，App Store、iCloud、iMessage 和 Apple 的安全更新也会一起停用。`on --names` 只屏蔽激活、软件更新和诊断报告。`status` 显示屏蔽了什么，`off` 取消屏蔽。
 
-它在恢复模式里不起作用。要管住恢复模式，请在路由器上屏蔽 `./dtk-guard.sh hosts` 列出的域名。代理和 VPN 会绕过这两种屏蔽。
-这个脚本我们只在虚拟 DTK 上测试过。
+它在恢复模式里不起作用。要管住恢复模式，请在路由器上屏蔽 `./dtk-guard.sh hosts` 列出的域名。代理和 VPN 会绕过这两种屏蔽。这个脚本我们只在虚拟 DTK 上测试过。
 
 想看 A12Z 的频率和功耗，可以用[给 mactop、macmon、pumas 和 asitop 的补丁](../monitors/README.zh-CN.md)。那里还有一个脚本，能帮到其他读取
 `powermetrics` 报告的程序。

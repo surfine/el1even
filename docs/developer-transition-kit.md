@@ -42,8 +42,11 @@ Each kit also needs the drivers of 11.7.11, which `bigsur` gets from Apple (1.7 
 the usual virtual Mac and has its own app, **Developer Transition Kit**. In Terminal, add `--dtk` to
 `start`, `update` and `delete`.
 
-If you do not have el1even yet and only want the kit, add `--dtk` and the path at the end of the
-install line instead.
+If you do not have el1even yet and only want the kit, one line does both:
+
+```bash
+curl -fsSL https://github.com/surfine/el1even/releases/latest/download/install.sh | bash -s -- --dtk ~/Downloads/UniversalMac_11.0_20A5299w_Restore.ipsw
+```
 
 Do not run programs there that you do not trust. The sandbox of these old systems does not
 work with the newer kernel, so apps can reach more than they should.

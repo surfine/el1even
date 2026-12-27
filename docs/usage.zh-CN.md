@@ -57,8 +57,7 @@ App 第一次打开这个文件夹时，macOS 会问它能不能使用网络宗�
 
 还有几件事：
 
-- 虚拟 Mac 里的任何程序都能读取、修改和删除这个文件夹里的文件。所以请共享放副本的文件夹，不要共享你的“文稿”。
-  在 `--share` 后面加 `--read-only`，就只能读取。
+- 虚拟 Mac 里的任何程序都能读取、修改和删除这个文件夹里的文件。所以请共享放副本的文件夹，不要共享你的“文稿”。在 `--share` 后面加 `--read-only`，就只能读取。
 - `--no-share` 和 `--no-clipboard` 关掉它们。`bigsur set vm` 显示开了什么。
 - 剪贴板只支持文字，最多 1 MB。两台 Mac 都能读到对方拷贝的内容，密码也一样。
 - `bigsur exec` 运行的命令打不开这个文件夹，因为那时 macOS 找不到人可以问。改用 [`tar`](#副本脚本和远程登录) 复制文件。
@@ -104,8 +103,7 @@ bigsur stop test
 
 ## 用 Virtualization.framework 启动
 
-`bigsur` 平常用 QEMU 运行虚拟 Mac。`bigsur start --vz` 会改用 Apple 的 Virtualization.framework 运行同一台虚拟 Mac。
-它只用这个框架的公开接口，系统完整性保护保持开启。这个功能比较新，测试比 QEMU 少。按我们的测量，两者速度差不多。
+`bigsur` 平常用 QEMU 运行虚拟 Mac。`bigsur start --vz` 会改用 Apple 的 Virtualization.framework 运行同一台虚拟 Mac。它只用这个框架的公开接口，系统完整性保护保持开启。这个功能比较新，测试比 QEMU 少。按我们的测量，两者速度差不多。
 
 这个选项只管这一次启动，每次都可以换。换之前先把虚拟 Mac 关机。如果它是用旧版 el1even 做的，第一次用 `--vz` 之前先运行一次
 `bigsur update`。
