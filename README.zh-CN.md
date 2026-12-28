@@ -134,7 +134,7 @@ mkdir -p ~/.claude/skills && cp -R el1even/skills/port-to-dtk ~/.claude/skills/
 
 然后说：“把这个 App 移植到 DTK。”
 
-如果你有真的 DTK，**千万不要抹掉它**。有机主反映，从 2024 年 12 月起，抹掉的 DTK 无法再次激活。[dtk-guard.sh](docs/developer-transition-kit.zh-CN.md#让真的-dtk-联网) 可以不让它联系 Apple，[几个监控工具的补丁](monitors/README.zh-CN.md)能显示
+如果你有真的 DTK，**千万不要抹掉它**。[有机主反映](https://blog.crystall1ne.dev/posts/2024/12/18/activating-after-death.html)，从 2024 年 12 月起，抹掉的 DTK 无法再次激活。[dtk-guard.sh](docs/developer-transition-kit.zh-CN.md#让真的-dtk-联网) 可以不让它联系 Apple，[几个监控工具的补丁](monitors/README.zh-CN.md)能显示
 A12Z 的频率和功耗。
 
 ## 使用
@@ -223,6 +223,13 @@ brew install ninja pkgconf glib pixman libslirp dtc nettle spice-protocol
 - [mojave](https://forum.370.network/viewtopic.php?t=57) 写过内部版本里的 Glade 和 Vapor，[TheBobPony](https://x.com/TheBobPony)
   找到了在 beta 1 里关掉 Glade 的办法。
 - [blacktop](https://github.com/blacktop) 做了 `ipsw`。[AppleDB](https://appledb.dev) 记得 Apple 忘掉的东西。
+
+还要感谢没有让 DTK 被遗忘的人：
+
+- [Kosutami](https://x.com/Kosutami_Ito) 花了很多时间提取它的早期版本，并在 2023 年展示了 20A2261g。
+- [dosdude1](https://x.com/dosdude1) [修好了几台](https://x.com/dosdude1/status/1790897041209467312)被 Apple 切坏的 DTK。
+- [crystall1nedev](https://github.com/crystall1nedev) 记下了真的 DTK 能做什么、不能做什么。自己那台恢复系统后无法激活，又跟大家一起[查出了原因](https://blog.crystall1ne.dev/posts/2024/12/18/activating-after-death.html)。我们劝你千万不要抹掉 DTK，依据就是这些记录。
+- AppleInternal 社群里还有很多人在保存、研究和记录这些机器。如果漏了你的名字，请告诉我们。
 
 短片里的 Mac 画面是真实录屏，机器人和企鹅是电脑动画，人声是合成的。没有企鹅被要求保持社交距离。
 

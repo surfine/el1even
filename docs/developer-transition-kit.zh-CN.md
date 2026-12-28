@@ -80,7 +80,7 @@ bigsur create --dtk ~/Desktop/kit.dmg
 
 ## 让真的 DTK 联网
 
-有机主反映，从 2024 年 12 月起，抹掉的 DTK 无法再次激活。所以**千万不要抹掉你的 DTK**。据我们所知，还没有哪台 DTK 因为联网而不能用。如果你还是不想让它联系 Apple，就把 [dtk-guard.sh](../guest/dtk-guard.sh) 复制到 DTK 上：
+[有机主反映](https://blog.crystall1ne.dev/posts/2024/12/18/activating-after-death.html)，从 2024 年 12 月起，抹掉的 DTK 无法再次激活。所以**千万不要抹掉你的 DTK**。据我们所知，还没有哪台 DTK 因为联网而不能用。如果你还是不想让它联系 Apple，就把 [dtk-guard.sh](../guest/dtk-guard.sh) 复制到 DTK 上：
 
 ```bash
 sudo ./dtk-guard.sh on

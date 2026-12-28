@@ -86,7 +86,7 @@ Where the copy comes from, and whether you may use it, is your responsibility. P
 
 ## Take a real kit online
 
-Owners report that since December 2024, a kit that has been erased cannot be activated again. So **never erase yours**. We know of no kit that
+[Owners report](https://blog.crystall1ne.dev/posts/2024/12/18/activating-after-death.html) that since December 2024, a kit that has been erased cannot be activated again. So **never erase yours**. We know of no kit that
 stopped working because it went online. If you still do not want yours to talk to Apple, copy
 [dtk-guard.sh](../guest/dtk-guard.sh) to it:
 

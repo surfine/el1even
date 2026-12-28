@@ -156,7 +156,7 @@ mkdir -p ~/.claude/skills && cp -R el1even/skills/port-to-dtk ~/.claude/skills/
 
 Then say: "Port this app to the DTK."
 
-If you own a real kit, **never erase it**. Owners report that since December 2024, a kit that has been erased cannot be activated again.
+If you own a real kit, **never erase it**. [Owners report](https://blog.crystall1ne.dev/posts/2024/12/18/activating-after-death.html) that since December 2024, a kit that has been erased cannot be activated again.
 [dtk-guard.sh](docs/developer-transition-kit.md#take-a-real-kit-online) can keep yours from talking to Apple, and
 [patched monitors](monitors/README.md) show the clock speed and power of its A12Z.
 
@@ -252,6 +252,14 @@ We stand on the shoulders of people who did the hard parts:
 - [mojave](https://forum.370.network/viewtopic.php?t=57) described Glade and Vapor in an internal build, and
   [TheBobPony](https://x.com/TheBobPony) found the way to turn Glade off in beta 1.
 - [blacktop](https://github.com/blacktop) makes `ipsw`, and [AppleDB](https://appledb.dev) remembers what Apple forgot.
+
+And we thank the people who kept the Developer Transition Kit from being forgotten:
+
+- [Kosutami](https://x.com/Kosutami_Ito) spent a lot of time dumping its early builds, and showed 20A2261g in 2023.
+- [dosdude1](https://x.com/dosdude1) [repaired kits](https://x.com/dosdude1/status/1790897041209467312) that Apple had cut up.
+- [crystall1nedev](https://github.com/crystall1nedev) wrote down what a real kit can and cannot do. When their own kit did not activate after a
+  restore, they helped to [find out why](https://blog.crystall1ne.dev/posts/2024/12/18/activating-after-death.html). Our advice never to erase one rests on that work.
+- Many others in the AppleInternal community save, study and document these machines. If your name is missing, please tell us.
 
 The Mac screens in the film are real recordings. The robots and the penguins are computer graphics, and the voices are synthetic.
 No penguin was asked to keep its distance.
